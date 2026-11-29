@@ -642,14 +642,16 @@ def parse_task_status(raw: Dict[str, Any]) -> Dict[str, Any]:
         eta_sec = int((total_len - completed_len) / down_speed)
 
     files_detail = []
-    for f in files:
+    for idx, f in enumerate(files):
         f_path = f.get("path", "")
         f_len = int(f.get("length", 0))
         f_completed = int(f.get("completedLength", 0))
         f_prog = round((f_completed / f_len * 100), 1) if f_len > 0 else 0.0
         rel_name = os.path.relpath(f_path, TORRENT_DOWNLOAD_DIR) if f_path and TORRENT_DOWNLOAD_DIR in f_path else (os.path.basename(f_path) or f_path)
         files_detail.append({
+            "index": idx,
             "name": rel_name or os.path.basename(f_path) or primary_name,
+            "path": f_path,
             "length": f_len,
             "length_str": format_bytes(f_len),
             "completed_length": f_completed,
@@ -661,7 +663,9 @@ def parse_task_status(raw: Dict[str, Any]) -> Dict[str, Any]:
     # 파일 목록이 비어있다면, 최소 1개의 단일 파일 정보로 자동 생성
     if not files_detail and (total_len > 0 or primary_name):
         files_detail.append({
+            "index": 0,
             "name": primary_name,
+            "path": file_path,
             "length": total_len,
             "length_str": format_bytes(total_len),
             "completed_length": completed_len,

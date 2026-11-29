@@ -4,13 +4,13 @@ GUMA™ Torrent Downloader API Router
 """
 
 import os
-import shutil
-import zipfile
-import tempfile
+import time
+import zlib
+import struct
 import urllib.parse
-from typing import Dict, Any
-from fastapi import APIRouter, UploadFile, File, HTTPException, BackgroundTasks
-from fastapi.responses import FileResponse
+from typing import Dict, Any, Iterator, List, Tuple
+from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi.responses import FileResponse, StreamingResponse
 
 from pydantic import BaseModel
 
@@ -22,23 +22,161 @@ except ImportError:
 router = APIRouter(prefix="/api/torrent", tags=["Torrent Downloader"])
 
 
+def _dos_datetime(mtime: float) -> Tuple[int, int]:
+    """UNIX 타임스탬프를 ZIP 표준 DOS (time, date) 16비트 정수로 변환합니다."""
+    lt = time.localtime(mtime)
+    year = max(1980, min(2107, lt.tm_year))
+    dos_time = (lt.tm_hour << 11) | (lt.tm_min << 5) | (lt.tm_sec // 2)
+    dos_date = ((year - 1980) << 9) | (lt.tm_mon << 5) | lt.tm_mday
+    return dos_time, dos_date
 
 
-def cleanup_after_download(file_or_dir_path: str, gid: str):
-    """브라우저로 다운로드 전송이 완료된 후 서버 내부의 임시 파일을 안전하게 영구 삭제합니다."""
-    try:
-        if os.path.isfile(file_or_dir_path):
-            os.remove(file_or_dir_path)
-            print(f"[Torrent Cleanup] 임시 파일 전송 완료 및 삭제: {file_or_dir_path}")
-        elif os.path.isdir(file_or_dir_path):
-            shutil.rmtree(file_or_dir_path, ignore_errors=True)
-            print(f"[Torrent Cleanup] 임시 폴더 전송 완료 및 삭제: {file_or_dir_path}")
+def _stream_zip64_directory(parent_dir: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    """
+    임시 파일(/tmp) 생성 및 CPU 압축 지연 없이 디렉터리 전체를
+    표준 ZIP64 무압축(ZIP_STORED) 스트림으로 실시간 전송하는 제너레이터.
+    - 4GB 이상(19GB, 100GB 등) 초대용량 폴더 100% 지원
+    - 클릭 즉시 첫 바이트 응답 시작 (Cloudflare 100초 타임아웃 완벽 방지)
+    - /tmp 임시 디스크 사용량 0바이트, 메모리 사용량 ~1MB 고정
+    """
+    base_parent = os.path.dirname(parent_dir)
+    entries: List[Tuple[str, str]] = []
+    for root, _, files in os.walk(parent_dir):
+        for fname in sorted(files):
+            full_path = os.path.join(root, fname)
+            if os.path.isfile(full_path):
+                rel_path = os.path.relpath(full_path, base_parent).replace("\\", "/")
+                entries.append((full_path, rel_path))
 
-        # aria2c 결과 큐 및 디스크 잔여물 최종 청소
-        aria2_service.cleanup_task_disk_files(gid)
-        aria2_service.cancel_task(gid)
-    except Exception as e:
-        print(f"[Torrent Cleanup] 다운로드 완료 후 정리 오류 ({gid}): {e}")
+    offset = 0
+    central_records: List[bytes] = []
+    flags = (1 << 3) | (1 << 11)  # Bit 3: Data Descriptor, Bit 11: UTF-8 파일명
+
+    for full_path, arcname in entries:
+        name_bytes = arcname.encode("utf-8")
+        try:
+            st = os.stat(full_path)
+            dos_time, dos_date = _dos_datetime(st.st_mtime)
+        except OSError:
+            dos_time, dos_date = _dos_datetime(time.time())
+
+        local_header_offset = offset
+
+        # ZIP64 Local File Header (Data Descriptor와 함께 사용 시 0xFFFFFFFF 마커 + 16B ZIP64 Extra)
+        zip64_local_extra = struct.pack("<HHQQ", 0x0001, 16, 0, 0)
+        local_header = struct.pack(
+            "<4sHHHHHIIIHH",
+            b"PK\x03\x04",
+            45,                  # version needed (4.5 = ZIP64)
+            flags,
+            0,                   # compression method (0 = ZIP_STORED 무압축)
+            dos_time,
+            dos_date,
+            0,                   # crc32 (Data Descriptor에서 제공)
+            0xFFFFFFFF,          # compressed size -> ZIP64
+            0xFFFFFFFF,          # uncompressed size -> ZIP64
+            len(name_bytes),
+            len(zip64_local_extra),
+        ) + name_bytes + zip64_local_extra
+
+        yield local_header
+        offset += len(local_header)
+
+        # 파일 본문 청크 스트리밍 + 실시간 CRC32 계산
+        crc = 0
+        file_size = 0
+        with open(full_path, "rb") as fp:
+            while True:
+                chunk = fp.read(chunk_size)
+                if not chunk:
+                    break
+                crc = zlib.crc32(chunk, crc)
+                file_size += len(chunk)
+                yield chunk
+                offset += len(chunk)
+
+        crc &= 0xFFFFFFFF
+
+        # ZIP64 Data Descriptor (64비트 크기 2개 포함: 총 24바이트)
+        data_descriptor = struct.pack("<4sIQQ", b"PK\x07\x08", crc, file_size, file_size)
+        yield data_descriptor
+        offset += len(data_descriptor)
+
+        # Central Directory File Header (ZIP64 Extra: uncompressed, compressed, local_header_offset)
+        zip64_cd_extra = struct.pack(
+            "<HHQQQ", 0x0001, 24, file_size, file_size, local_header_offset
+        )
+        cd_record = struct.pack(
+            "<4sHHHHHHIIIHHHHHII",
+            b"PK\x01\x02",
+            45,                  # version made by
+            45,                  # version needed (ZIP64)
+            flags,
+            0,                   # compression method (0 = ZIP_STORED)
+            dos_time,
+            dos_date,
+            crc,
+            0xFFFFFFFF,          # compressed size -> ZIP64 extra
+            0xFFFFFFFF,          # uncompressed size -> ZIP64 extra
+            len(name_bytes),
+            len(zip64_cd_extra),
+            0,                   # comment length
+            0,                   # disk number start
+            0,                   # internal file attributes
+            0,                   # external file attributes
+            0xFFFFFFFF,          # local header offset -> ZIP64 extra
+        ) + name_bytes + zip64_cd_extra
+        central_records.append(cd_record)
+
+    cd_start_offset = offset
+    cd_size = 0
+    for rec in central_records:
+        yield rec
+        cd_size += len(rec)
+    offset += cd_size
+
+    entry_count = len(central_records)
+    zip64_eocd_offset = offset
+
+    # ZIP64 End of Central Directory Record (56바이트)
+    zip64_eocd = struct.pack(
+        "<4sQHHIIQQQQ",
+        b"PK\x06\x06",
+        44,                      # remaining size
+        45,                      # version made by
+        45,                      # version needed
+        0,                       # disk number
+        0,                       # disk with CD start
+        entry_count,
+        entry_count,
+        cd_size,
+        cd_start_offset,
+    )
+    yield zip64_eocd
+
+    # ZIP64 End of Central Directory Locator (20바이트)
+    zip64_locator = struct.pack(
+        "<4sIQI",
+        b"PK\x06\x07",
+        0,                       # disk with ZIP64 EOCD
+        zip64_eocd_offset,
+        1,                       # total disks
+    )
+    yield zip64_locator
+
+    # Standard End of Central Directory Record (22바이트)
+    eocd = struct.pack(
+        "<4sHHHHIIH",
+        b"PK\x05\x06",
+        0,
+        0,
+        min(entry_count, 0xFFFF),
+        min(entry_count, 0xFFFF),
+        min(cd_size, 0xFFFFFFFF),
+        min(cd_start_offset, 0xFFFFFFFF),
+        0,
+    )
+    yield eocd
 
 
 from starlette.concurrency import run_in_threadpool
@@ -102,10 +240,12 @@ def cancel_torrent_task(gid: str):
 
 
 @router.get("/download/{gid}")
-def download_completed_torrent(gid: str, background_tasks: BackgroundTasks):
+def download_completed_torrent(gid: str):
     """
-    다운로드가 완료된 콘텐츠를 브라우저로 스트리밍 전송합니다.
-    다중 파일인 경우 ZIP으로 묶어서 전송하며, 전송 완료 후 서버 임시 파일은 영구 삭제됩니다.
+    다운로드가 완료된 콘텐츠를 브라우저로 즉시 스트리밍 전송합니다.
+    - 다중 파일/폴더: 임시 디스크(/tmp)를 사용하지 않는 무압축 ZIP64 실시간 스트리밍 (클릭 즉시 다운로드 시작, 4GB+ 지원)
+    - 단일 파일: HTTP Range 이어받기를 지원하는 FileResponse 스트리밍
+    - 전송 중 네트워크 끊김 시 재시도를 위해 원본은 자동 삭제하지 않으며, 사용자가 화면의 '삭제' 버튼으로 직접 정리합니다.
     """
     task = aria2_service.get_task_status(gid)
     if not task:
@@ -120,53 +260,81 @@ def download_completed_torrent(gid: str, background_tasks: BackgroundTasks):
 
     is_dir = task.get("is_directory", False) or os.path.isdir(file_path)
 
-    # 1. 다중 파일 또는 디렉터리인 경우: 전체 콘텐츠를 ZIP으로 압축하여 전송
+    # 1. 다중 파일 또는 디렉터리인 경우: 임시 파일 없는 실시간 무압축 ZIP64 스트리밍
     if is_dir:
         parent_dir = file_path if os.path.isdir(file_path) else os.path.dirname(file_path)
         folder_name = task.get("name") or os.path.basename(parent_dir)
         zip_filename = f"{folder_name}.zip"
-        temp_zip_path = os.path.join(tempfile.gettempdir(), f"guma_torrent_{gid}.zip")
+        quoted_zipname = urllib.parse.quote(zip_filename)
 
-        try:
-            with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                for root, _, files in os.walk(parent_dir):
-                    for f in files:
-                        full_f = os.path.join(root, f)
-                        arcname = os.path.relpath(full_f, os.path.dirname(parent_dir))
-                        zipf.write(full_f, arcname)
+        return StreamingResponse(
+            _stream_zip64_directory(parent_dir),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{quoted_zipname}\"; filename*=UTF-8''{quoted_zipname}",
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            }
+        )
 
-            quoted_zipname = urllib.parse.quote(zip_filename)
-            background_tasks.add_task(cleanup_after_download, temp_zip_path, gid)
-
-            return FileResponse(
-                path=temp_zip_path,
-                filename=zip_filename,
-                media_type="application/zip",
-                headers={
-                    "Content-Disposition": f"attachment; filename=\"{quoted_zipname}\"; filename*=UTF-8''{quoted_zipname}"
-                }
-            )
-        except Exception as e:
-            if os.path.exists(temp_zip_path):
-                os.remove(temp_zip_path)
-            raise HTTPException(status_code=500, detail=f"결과물 압축 중 오류 발생: {e}")
-
-    # 2. 단일 파일인 경우: 원본 파일 그대로 스트리밍 전송
+    # 2. 단일 파일인 경우: 원본 파일 그대로 스트리밍 전송 (Range 이어받기 지원)
     if os.path.isfile(file_path):
         filename = os.path.basename(file_path)
         quoted_filename = urllib.parse.quote(filename)
-        background_tasks.add_task(cleanup_after_download, file_path, gid)
 
         return FileResponse(
             path=file_path,
             filename=filename,
             media_type="application/octet-stream",
             headers={
-                "Content-Disposition": f"attachment; filename=\"{quoted_filename}\"; filename*=UTF-8''{quoted_filename}"
+                "Content-Disposition": f"attachment; filename=\"{quoted_filename}\"; filename*=UTF-8''{quoted_filename}",
+                "Cache-Control": "no-store",
             }
         )
 
     raise HTTPException(status_code=404, detail="전송 가능한 파일을 찾을 수 없습니다.")
+
+
+@router.get("/download/{gid}/file/{file_index}")
+def download_single_torrent_file(gid: str, file_index: int):
+    """
+    다중 파일 토렌트(폴더) 내부의 특정 개별 파일을 직접 스트리밍 다운로드합니다.
+    FileResponse 기반이므로 HTTP Range(이어받기)를 기본 지원합니다.
+    """
+    task = aria2_service.get_task_status(gid)
+    if not task:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+
+    files_detail = task.get("files_detail") or []
+    if file_index < 0 or file_index >= len(files_detail):
+        raise HTTPException(status_code=404, detail="요청한 파일 인덱스를 찾을 수 없습니다.")
+
+    target = files_detail[file_index]
+    if task.get("status") != "complete" and float(target.get("progress", 0)) < 100.0:
+        raise HTTPException(status_code=400, detail="아직 완료되지 않은 파일입니다.")
+
+    target_path = target.get("path", "")
+    if not target_path or not os.path.isfile(target_path):
+        raise HTTPException(status_code=404, detail="서버에서 해당 개별 파일을 찾을 수 없습니다.")
+
+    # 경로 탈출(Path Traversal) 방지 보안 검증
+    real_base = os.path.realpath(aria2_service.TORRENT_DOWNLOAD_DIR)
+    real_target = os.path.realpath(target_path)
+    if os.path.commonpath([real_base, real_target]) != real_base:
+        raise HTTPException(status_code=403, detail="허용되지 않은 파일 경로입니다.")
+
+    filename = os.path.basename(real_target)
+    quoted_filename = urllib.parse.quote(filename)
+
+    return FileResponse(
+        path=real_target,
+        filename=filename,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{quoted_filename}\"; filename*=UTF-8''{quoted_filename}",
+            "Cache-Control": "no-store",
+        }
+    )
 
 
 @router.post("/engine/start")

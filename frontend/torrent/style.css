@@ -768,6 +768,23 @@
   color: var(--muted);
 }
 
+.btn-file-dl {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, #10b981 45%, transparent);
+  background: color-mix(in srgb, #10b981 14%, transparent);
+  color: #10b981;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.btn-file-dl:hover {
+  background: #10b981;
+  color: #fff;
+}
+
 .file-prog-badge {
   padding: 1px 5px;
   border-radius: 4px;

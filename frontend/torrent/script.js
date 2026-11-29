@@ -624,7 +624,7 @@
 
   /* ── 4. 브라우저 다운로드 & 파일/작업 영구 삭제 ──────────────────── */
   function triggerDownload(gid, name) {
-    if (downloadingGids.has(gid) || actionStatusMap.has(gid)) return; // 이중 다운로드 완벽 차단
+    if (downloadingGids.has(gid) || actionStatusMap.has(gid)) return; // 연타 이중 요청 차단
 
     downloadingGids.add(gid);
     lockCardActions(gid, 'downloading');
@@ -638,19 +638,24 @@
     a.click();
     document.body.removeChild(a);
 
-    // 다운로드 시작 후 빠른 확인을 위해 폴링 가속 (모바일 브라우저 다단계 인터벌)
-    scheduleNextPoll(1200);
-    setTimeout(fetchStatus, 2500);
-    setTimeout(fetchStatus, 4500);
-    setTimeout(fetchStatus, 7000);
-
-    // 안전 가드: 혹시 10분 이상 비정상 지연될 경우에만 예외적으로 잠금 해제
+    // 실시간 스트리밍으로 즉시 다운로드가 시작되므로 2.5초 후 버튼 잠금 해제 (재시도/개별 받기 지원)
     setTimeout(() => {
       if (downloadingGids.has(gid)) {
         downloadingGids.delete(gid);
         unlockCardActions(gid);
       }
-    }, 600000);
+    }, 2500);
+  }
+
+  function triggerSingleFileDownload(gid, fileIndex) {
+    const base = getEffectiveApiBase();
+    const downloadUrl = `${base}/api/torrent/download/${gid}/file/${fileIndex}`;
+    const a = document.createElement('a');
+    a.href = downloadUrl;
+    a.setAttribute('download', '');
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   }
 
   async function removeCompletedTask(gid, name) {
@@ -749,7 +754,14 @@
 
     if (modalFilesCount) modalFilesCount.textContent = files.length;
     if (modalFilesList) {
-      modalFilesList.innerHTML = files.map(f => `
+      const canDownloadAny = task.status === 'complete';
+      modalFilesList.innerHTML = files.map((f, idx) => {
+        const fIdx = (typeof f.index === 'number') ? f.index : idx;
+        const isFileDone = canDownloadAny || (f.progress >= 100);
+        const dlBtnHtml = isFileDone
+          ? `<button type="button" class="btn-file-dl" data-gid="${task.gid}" data-idx="${fIdx}" title="이 파일만 개별 내려받기">받기</button>`
+          : '';
+        return `
         <div class="modal-file-item">
           <div class="file-name-wrap" title="${escapeHtml(f.name)}">
             <span class="file-name-text">${escapeHtml(f.name)}</span>
@@ -757,9 +769,22 @@
           <div class="file-meta-wrap">
             <span>${f.length_str}</span>
             <span class="file-prog-badge ${f.progress >= 100 ? 'complete' : ''}">${f.progress}%</span>
+            ${dlBtnHtml}
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
+
+      modalFilesList.querySelectorAll('.btn-file-dl').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const targetGid = btn.getAttribute('data-gid');
+          const targetIdx = parseInt(btn.getAttribute('data-idx'), 10);
+          if (targetGid && !Number.isNaN(targetIdx)) {
+            triggerSingleFileDownload(targetGid, targetIdx);
+          }
+        });
+      });
     }
 
     // 하단 액션 버튼 주입 (취소/취소중, 삭제/삭제중 명확한 구분)

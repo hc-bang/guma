@@ -203,6 +203,59 @@
       gap: 10px;
     }
 
+    .yt-dl-progress-wrap {
+      display: none;
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--accent) 8%, var(--btn));
+      border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+    }
+
+    .yt-dl-progress-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 6px;
+      gap: 8px;
+    }
+
+    .yt-dl-progress-sub {
+      color: var(--muted);
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .yt-dl-progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--border) 70%, transparent);
+      overflow: hidden;
+    }
+
+    .yt-dl-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--accent, #3b82f6);
+      transition: width 0.15s ease;
+    }
+
+    .yt-dl-progress-fill.indeterminate {
+      width: 35% !important;
+      animation: ytProgressSlide 1.2s ease-in-out infinite;
+    }
+
+    @keyframes ytProgressSlide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(300%); }
+    }
+
     .yt-dl-btn {
       flex: 0 0 130px;
       width: 130px;
@@ -600,6 +653,15 @@
             <div class="yt-actions" style="flex-wrap: wrap; gap: 8px;">
               <button id="btn-dl-mp4" class="yt-dl-btn" style="flex: 1 1 140px; font-weight: 700;">🎬 MP4 다운로드</button>
               <button id="btn-dl-mp3" class="yt-dl-btn" style="flex: 1 1 140px; font-weight: 700;">🎵 MP3 다운로드</button>
+            </div>
+            <div id="yt-dl-progress" class="yt-dl-progress-wrap">
+              <div class="yt-dl-progress-head">
+                <span id="yt-dl-progress-label">서버에서 영상 준비 중...</span>
+                <span id="yt-dl-progress-sub" class="yt-dl-progress-sub">0초</span>
+              </div>
+              <div class="yt-dl-progress-track">
+                <div id="yt-dl-progress-fill" class="yt-dl-progress-fill indeterminate"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -1147,7 +1209,12 @@
 
     initChannels();
 
-    // 유튜브 자체 다운로드 실행 함수 (Blob 스트리밍으로 사이트 내에서 직접 저장)
+    function formatBytesMB(bytes) {
+      if (!bytes || bytes <= 0) return '0 MB';
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    // 유튜브 자체 다운로드 실행 함수 (ReadableStream 실시간 진행률 표시 + 사이트 내 직접 저장)
     async function triggerDownload(formatType) {
       if (!currentVideoUrl) {
         alert('먼저 영상을 선택하거나 URL을 분석하세요.');
@@ -1159,14 +1226,38 @@
       const targetBtn = formatType === 'mp4' ? mp4Btn : mp3Btn;
       const originalText = targetBtn.innerHTML;
 
+      const progWrap = document.getElementById('yt-dl-progress');
+      const progLabel = document.getElementById('yt-dl-progress-label');
+      const progSub = document.getElementById('yt-dl-progress-sub');
+      const progFill = document.getElementById('yt-dl-progress-fill');
+
       targetBtn.disabled = true;
       mp4Btn.disabled = true;
       mp3Btn.disabled = true;
-      targetBtn.innerHTML = `<span>⏳ 다운로드 중...</span>`;
+      targetBtn.innerHTML = `<span>⏳ 서버 처리 중...</span>`;
+
+      if (progWrap && progLabel && progSub && progFill) {
+        progWrap.style.display = 'block';
+        progLabel.textContent = '⏳ 서버에서 영상 추출·병합 중...';
+        progSub.textContent = '0초';
+        progFill.className = 'yt-dl-progress-fill indeterminate';
+        progFill.style.width = '0%';
+      }
+
+      const startTs = Date.now();
+      let prepTimer = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startTs) / 1000);
+        if (progSub) progSub.textContent = `${elapsed}초 경과`;
+        targetBtn.innerHTML = `<span>⏳ 처리 중 (${elapsed}초)</span>`;
+      }, 1000);
 
       try {
-        const downloadUrl = `${API_BASE}/api/youtube/download?url=${encodeURIComponent(currentVideoUrl)}&format_type=${formatType}`;
+        const apiBase = (window.GumaCore && window.GumaCore.getApiBase) ? window.GumaCore.getApiBase() : API_BASE;
+        const downloadUrl = `${apiBase}/api/youtube/download?url=${encodeURIComponent(currentVideoUrl)}&format_type=${formatType}`;
         const response = await fetch(downloadUrl);
+
+        clearInterval(prepTimer);
+        prepTimer = null;
 
         if (!response.ok) {
           let errDetail = '다운로드에 실패했습니다.';
@@ -1179,8 +1270,59 @@
           throw new Error(errDetail);
         }
 
-        targetBtn.innerHTML = `<span>💾 파일 저장 중...</span>`;
-        const blob = await response.blob();
+        const totalBytes = parseInt(response.headers.get('content-length') || '0', 10) || 0;
+        const contentType = response.headers.get('content-type') || (formatType === 'mp3' ? 'audio/mpeg' : 'video/mp4');
+
+        let blob;
+        if (response.body && typeof response.body.getReader === 'function') {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let receivedBytes = 0;
+          const transferStart = Date.now();
+          let lastUiUpdate = 0;
+
+          if (progFill) {
+            progFill.className = 'yt-dl-progress-fill';
+            if (totalBytes <= 0) progFill.className = 'yt-dl-progress-fill indeterminate';
+          }
+          if (progLabel) progLabel.textContent = '💾 PC로 파일 전송 중...';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            receivedBytes += value.byteLength;
+
+            const now = Date.now();
+            if (now - lastUiUpdate >= 150) {
+              lastUiUpdate = now;
+              const sec = Math.max((now - transferStart) / 1000, 0.1);
+              const speedMBs = (receivedBytes / (1024 * 1024) / sec).toFixed(1);
+
+              if (totalBytes > 0) {
+                const pct = Math.min(100, Math.round((receivedBytes / totalBytes) * 100));
+                targetBtn.innerHTML = `<span>💾 저장 중 ${pct}%</span>`;
+                if (progFill) progFill.style.width = `${pct}%`;
+                if (progSub) progSub.textContent = `${formatBytesMB(receivedBytes)} / ${formatBytesMB(totalBytes)} (${pct}%) · ${speedMBs} MB/s`;
+              } else {
+                targetBtn.innerHTML = `<span>💾 ${formatBytesMB(receivedBytes)}</span>`;
+                if (progSub) progSub.textContent = `${formatBytesMB(receivedBytes)} 수신 · ${speedMBs} MB/s`;
+              }
+            }
+          }
+
+          if (progFill) {
+            progFill.className = 'yt-dl-progress-fill';
+            progFill.style.width = '100%';
+          }
+          if (progLabel) progLabel.textContent = '✅ 전송 완료! 파일 저장 중...';
+          if (progSub) progSub.textContent = `${formatBytesMB(receivedBytes)} (100%)`;
+
+          blob = new Blob(chunks, { type: contentType });
+        } else {
+          targetBtn.innerHTML = `<span>💾 파일 저장 중...</span>`;
+          blob = await response.blob();
+        }
 
         // 1순위: 현재 카드에 표시된 실제 영상 제목 가져오기
         const currentTitle = document.getElementById('yt-card-title')?.textContent?.trim() || '';
@@ -1199,7 +1341,6 @@
           }
         }
 
-
         const blobUrl = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = blobUrl;
@@ -1213,16 +1354,18 @@
         targetBtn.innerHTML = `<span>✅ 다운로드 완료!</span>`;
         setTimeout(() => {
           closeModal();
-        }, 600);
+        }, 700);
 
       } catch (err) {
         alert(`다운로드 오류:\n${err.message}`);
       } finally {
+        if (prepTimer) clearInterval(prepTimer);
         setTimeout(() => {
           targetBtn.innerHTML = originalText;
           mp4Btn.disabled = false;
           mp3Btn.disabled = false;
-        }, 650);
+          if (progWrap) progWrap.style.display = 'none';
+        }, 750);
       }
     }
 

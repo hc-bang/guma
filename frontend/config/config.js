@@ -1069,8 +1069,8 @@ async function initProfileTabSelector() {
       profiles = await window.GumaCore.loadProfiles();
     } else {
       profiles = [
-        { id: 'default', name: '기본 (PC)', icon: '🖥️', is_default: true },
-        { id: 'mobile',  name: '모바일',    icon: '📱', is_default: false }
+        { id: 'default', name: '기본 (PC)', icon: '⭐', is_default: true },
+        { id: 'mobile',  name: '모바일',    icon: '',   is_default: false }
       ];
     }
 
@@ -1085,7 +1085,7 @@ async function initProfileTabSelector() {
     profiles.forEach(p => {
       const opt = document.createElement('option');
       opt.value = p.id;
-      opt.textContent = `${p.icon || '🏷️'} ${p.name}`;
+      opt.textContent = p.is_default ? `⭐ ${p.name}` : p.name;
       if (p.id === curProfileId) opt.selected = true;
       sel.appendChild(opt);
     });

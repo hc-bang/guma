@@ -212,7 +212,7 @@
     const mapped = rawProfiles.map(p => ({
       id: p.id,
       name: p.name,
-      icon: p.is_default ? '⭐' : (p.id === 'mobile' ? '📱' : '🏷️'),
+      icon: p.is_default ? '⭐' : '',
       is_default: !!p.is_default
     }));
     try { localStorage.setItem(STORAGE_KEYS.PROFILES_CACHE, JSON.stringify(mapped)); } catch {}
@@ -248,8 +248,8 @@
     }
 
     return [
-      { id: 'default', name: '기본 (PC)', icon: '🖥️', is_default: true },
-      { id: 'mobile',  name: '모바일',    icon: '📱', is_default: false }
+      { id: 'default', name: '기본 (PC)', icon: '⭐', is_default: true },
+      { id: 'mobile',  name: '모바일',    icon: '',   is_default: false }
     ];
   }
 

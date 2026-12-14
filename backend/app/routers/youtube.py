@@ -28,6 +28,29 @@ router = APIRouter(
 )
 
 
+def _get_youtube_cookiefile() -> Optional[str]:
+    """
+    서버에 배치된 YouTube 쿠키 파일(Netscape cookies.txt)을 자동 탐색합니다.
+    우선순위: YOUTUBE_COOKIES_FILE 환경변수 > 프로젝트 루트/백엔드 폴더의 youtube_cookies.txt / cookies.txt
+    """
+    env_path = os.getenv("YOUTUBE_COOKIES_FILE", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # backend
+    project_root = os.path.dirname(base_dir)
+    candidates = [
+        os.path.join(project_root, "youtube_cookies.txt"),
+        os.path.join(project_root, "cookies.txt"),
+        os.path.join(base_dir, "youtube_cookies.txt"),
+        os.path.join(base_dir, "cookies.txt"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 
 def cleanup_file(path: str):
     """다운로드 완료 후 임시 파일을 삭제합니다."""
@@ -773,47 +796,39 @@ def get_subscription_feed(req: FeedRequest):
 def download_video(url: str, format_type: str = "mp4", background_tasks: BackgroundTasks = None):
     """
     선택한 유튜브 포맷(mp4 비디오 또는 mp3 오디오)으로 변환/다운로드하여 스트리밍 파일을 반환합니다.
+    - 최신 yt-dlp 기본 클라이언트 전략을 우선 사용하고, 실패 시 다중 클라이언트(tv_embedded/web_safari/mweb → android/ios) 폴백
+    - 서버에 youtube_cookies.txt(또는 YOUTUBE_COOKIES_FILE)가 있으면 자동 연동
     """
     if not url:
         raise HTTPException(status_code=400, detail="유효한 유튜브 URL이 필요합니다.")
 
     temp_dir = tempfile.gettempdir()
-    out_tmpl = os.path.join(temp_dir, 'guma_yt_%(id)s_%(ext)s')
+    out_tmpl = os.path.join(temp_dir, 'guma_yt_%(id)s.%(ext)s')
+    cookiefile = _get_youtube_cookiefile()
 
-    base_ydl_opts = {
+    base_ydl_opts: Dict[str, Any] = {
         'outtmpl': out_tmpl,
         'quiet': True,
         'no_warnings': True,
         'no_check_certificates': True,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-            'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
-            'Sec-Ch-Ua': '"Chromium";v="128", "Not;A=Brand";v="24", "Google Chrome";v="128"',
-            'Sec-Ch-Ua-Mobile': '?0',
-            'Sec-Ch-Ua-Platform': '"Windows"',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none',
-            'Sec-Fetch-User': '?1',
-        },
         'extractor_args': {
             'youtube': {
-                'player_client': ['android', 'ios'],
-                'player_skip': ['webpage', 'configs'],
                 'lang': ['ko']
             }
         }
     }
+    if cookiefile:
+        base_ydl_opts['cookiefile'] = cookiefile
 
-    if format_type.lower() == "mp3":
-        ydl_opts = {
+    is_mp3 = (format_type.lower() == "mp3")
+    if is_mp3:
+        primary_opts = {
             **base_ydl_opts,
-            'format': 'ba/bestaudio/best',
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
         }
         if FFMPEG_PATH:
-            ydl_opts['ffmpeg_location'] = FFMPEG_PATH
-            ydl_opts['postprocessors'] = [{
+            primary_opts['ffmpeg_location'] = FFMPEG_PATH
+            primary_opts['postprocessors'] = [{
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': 'mp3',
                 'preferredquality': '192',
@@ -822,50 +837,76 @@ def download_video(url: str, format_type: str = "mp4", background_tasks: Backgro
         default_ext = "mp3"
     else:
         # mp4 format: 1080p/720p 고화질 우선 결합
-        ydl_opts = {
+        primary_opts = {
             **base_ydl_opts,
-            'format': 'bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo*+bestaudio/best',
+            'format': 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
             'merge_output_format': 'mp4',
         }
         if FFMPEG_PATH:
-            ydl_opts['ffmpeg_location'] = FFMPEG_PATH
+            primary_opts['ffmpeg_location'] = FFMPEG_PATH
 
         media_type = "video/mp4"
         default_ext = "mp4"
 
-    try:
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-        except Exception as first_err:
-            first_err_msg = str(first_err)
-            print(f"[YouTube] 1차 다운로드 실패 ({first_err_msg}), 2차 모바일 안전 폴백 시도...")
-            # 2차 시도: android 클라이언트 + 포맷 18/best 안전 폴백
-            fallback_opts = {
-                **ydl_opts,
-                'format': 'ba/bestaudio/best' if format_type.lower() == 'mp3' else '18/best[height<=1080]/best',
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': ['android', 'ios'],
-                        'lang': ['ko']
-                    }
+    # 3단계 클라이언트 폴백 전략: (1) yt-dlp 최신 기본 전략 → (2) tv_embedded/web_safari/mweb → (3) android/ios 안전 폴백
+    attempts = [
+        ("1차(기본 전략)", primary_opts),
+        ("2차(tv/web_safari/mweb)", {
+            **primary_opts,
+            'format': 'ba/bestaudio/best' if is_mp3 else 'best[height<=1080]/bestvideo*+bestaudio/best',
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['tv_embedded', 'web_safari', 'mweb'],
+                    'lang': ['ko']
                 }
             }
-            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+        }),
+        ("3차(android/ios 안전 폴백)", {
+            **primary_opts,
+            'format': 'ba/bestaudio/best' if is_mp3 else '18/best[height<=1080]/best',
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android', 'ios'],
+                    'lang': ['ko']
+                }
+            }
+        }),
+    ]
 
+    try:
+        info = None
+        downloaded_file = ""
+        last_err: Optional[Exception] = None
+
+        for label, opts in attempts:
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    downloaded_file = ydl.prepare_filename(info)
+                break
+            except Exception as attempt_err:
+                last_err = attempt_err
+                print(f"[YouTube] {label} 다운로드 실패: {attempt_err}")
+                # 멤버십 전용 영상은 재시도 불필요
+                if any(k in str(attempt_err) for k in ["회원 전용", "가입하여", "subscriber_only", "members-only", "Join this channel"]):
+                    raise attempt_err
+
+        if info is None:
+            raise last_err or RuntimeError("유튜브 영상 추출에 실패했습니다.")
 
         title = info.get("title", "video").replace("/", "_").replace("\\", "_")
-        
-        # 실제 생성된 파일 경로 찾기
-        downloaded_file = ydl.prepare_filename(info)
-        
-        # mp3 변환 후 확장자 보정
-        if format_type.lower() == "mp3" and FFMPEG_PATH:
-            base, _ = os.path.splitext(downloaded_file)
-            downloaded_file = base + ".mp3"
 
-        if not os.path.exists(downloaded_file):
+        # mp3/mp4 병합 후 최종 확장자 보정
+        if is_mp3 and FFMPEG_PATH:
+            base_name, _ = os.path.splitext(downloaded_file)
+            if os.path.exists(base_name + ".mp3"):
+                downloaded_file = base_name + ".mp3"
+        elif not is_mp3:
+            base_name, _ = os.path.splitext(downloaded_file)
+            if os.path.exists(base_name + ".mp4"):
+                downloaded_file = base_name + ".mp4"
+
+        if not downloaded_file or not os.path.exists(downloaded_file):
             # 백업 탐색
             video_id = info.get("id", "")
             files = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f.startswith(f"guma_yt_{video_id}")]
@@ -890,7 +931,8 @@ def download_video(url: str, format_type: str = "mp4", background_tasks: Backgro
             }
         )
 
-
+    except HTTPException:
+        raise
     except Exception as e:
         err_msg = str(e)
         print(f"[YouTube Download Error]: {err_msg}")
@@ -901,11 +943,18 @@ def download_video(url: str, format_type: str = "mp4", background_tasks: Backgro
                 detail="유튜브 다운로드 불가: 이 영상은 채널 유료 회원(멤버십) 전용 콘텐츠입니다. 유료 가입자 전용 영상은 일반 다운로드가 지원되지 않습니다."
             )
 
-        if any(k in err_msg for k in ["봇이 아님", "Sign in to confirm", "bot", "Requested format is not available"]):
+        if any(k in err_msg for k in ["봇이 아님", "Sign in to confirm", "confirm you’re not a bot", "confirm you're not a bot"]):
             raise HTTPException(
                 status_code=403,
-                detail="유튜브 다운로드 실패: 클라우드 IP 차단으로 인해 다운로드할 수 없습니다. (로컬 환경에서는 정상 작동합니다.)"
+                detail="유튜브 봇 확인(로그인) 요구: 서버에 youtube_cookies.txt를 배치하거나 yt-dlp를 최신 버전으로 업데이트해 주세요."
             )
+
+        if "Requested format is not available" in err_msg:
+            raise HTTPException(
+                status_code=502,
+                detail="유튜브 포맷 추출 실패: 서버의 yt-dlp를 최신 버전으로 업데이트(pip install -U yt-dlp)해 주세요."
+            )
+
         raise HTTPException(status_code=500, detail=f"유튜브 다운로드 실패: {err_msg}")
 
 

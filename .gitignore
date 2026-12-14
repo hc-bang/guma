@@ -17,3 +17,6 @@ downloads/
 
 # Storage (영구 보관 미디어 파일 전체 깃 제외)
 storage/
+
+# YouTube Cookies (민감 정보 유출 방지)
+*cookies*.txt

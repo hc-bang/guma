@@ -59,19 +59,8 @@ check_port_root() {
     fi
 }
 
-clean_garbage_files() {
-    # downloads 폴더 및 임시 디렉터리 내 잔여 가비지 일괄 청소
-    local dirs=("$SCRIPT_DIR/downloads" "$SCRIPT_DIR/downloads/torrent" "$SCRIPT_DIR/backend/downloads" "$SCRIPT_DIR/backend/downloads/torrent")
-    for d in "${dirs[@]}"; do
-        if [ -d "$d" ]; then
-            find "$d" -mindepth 1 ! -name ".gitkeep" ! -name ".gitignore" -exec rm -rf {} + 2>/dev/null
-        fi
-    done
-}
-
 start_unified_server() {
     ensure_log_dir
-    clean_garbage_files
     check_port_root
 
     # 유효성 검사

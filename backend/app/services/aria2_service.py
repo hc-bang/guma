@@ -933,55 +933,23 @@ def cleanup_task_disk_files(gid: str, target_path: str = ""):
 
 
 def cleanup_old_abandoned_files(max_age_seconds: int = 86400):
-    """24시간 이상 방치된 고아 다운로드 파일을 서버 디렉터리에서 주기적으로 정리합니다."""
-    now = time.time()
-    if not os.path.exists(TORRENT_DOWNLOAD_DIR):
-        return
-
-    try:
-        for entry in os.listdir(TORRENT_DOWNLOAD_DIR):
-            full_path = os.path.join(TORRENT_DOWNLOAD_DIR, entry)
-            mtime = os.path.getmtime(full_path)
-            if now - mtime > max_age_seconds:
-                if os.path.isdir(full_path):
-                    shutil.rmtree(full_path, ignore_errors=True)
-                else:
-                    os.remove(full_path)
-    except Exception as e:
-        print(f"[aria2] 오래된 파일 정리 오류: {e}")
+    """
+    [정책] 토렌트 다운로드 파일은 시스템에 의해 자동 삭제되지 않으며,
+    오직 사용자의 명시적 삭제 요청에 의해서만 삭제됩니다.
+    """
+    return
 
 
 def cleanup_startup_garbage() -> int:
-    """서버 시작 시 이전 세션의 잔여 불완전 다운로드 파일 및 시스템 임시 파일들을 일괄 정리합니다."""
-    print("[Garbage Cleanup] 서버 시작 시 임시 가비지 파일 정리를 진행합니다...")
-    target_dirs = [
-        TORRENT_DOWNLOAD_DIR,
-        os.path.join(PROJECT_ROOT, "downloads"),
-        os.path.join(PROJECT_ROOT, "downloads", "torrent"),
-        os.path.join(BASE_DIR, "downloads"),
-        os.path.join(BASE_DIR, "downloads", "torrent"),
-        os.path.join(BASE_DIR, "backend", "downloads", "torrent")
-    ]
+    """
+    서버 시작 시 시스템 임시 디렉터리(tempfile)의 잔여 임시 파일(guma_yt_*, guma_torrent_*)만 정리합니다.
+    [정책] 토렌트 다운로드 디렉터리(downloads, TORRENT_DOWNLOAD_DIR)의 파일은 절대 자동 삭제하지 않으며,
+    오직 사용자의 명시적 삭제 요청에 의해서만 삭제됩니다.
+    """
+    print("[Garbage Cleanup] 시스템 임시 파일(guma_yt_*, guma_torrent_*) 정리를 진행합니다... (토렌트 파일 보존)")
     cleaned_count = 0
-    for d in set(target_dirs):
-        if os.path.exists(d):
-            try:
-                for item in os.listdir(d):
-                    if item.lower() in [".gitkeep", ".gitignore"]:
-                        continue
-                    p = os.path.join(d, item)
-                    try:
-                        if os.path.isdir(p):
-                            shutil.rmtree(p, ignore_errors=True)
-                        else:
-                            os.remove(p)
-                        cleaned_count += 1
-                    except Exception:
-                        pass
-            except Exception:
-                pass
 
-    # 시스템 임시 디렉터리(tempfile) 내 GUMA 임시 파일(guma_yt_*, guma_torrent_*) 정리
+    # 시스템 임시 디렉터리(tempfile) 내 GUMA 임시 파일(guma_yt_*, guma_torrent_*)만 정리
     import tempfile
     temp_dir = tempfile.gettempdir()
     try:

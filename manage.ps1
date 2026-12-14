@@ -1,4 +1,4 @@
-﻿# Usage: .\manage.ps1
+# Usage: .\manage.ps1
 
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -71,26 +71,8 @@ function Get-CloudflaredPath {
 # 1, 2, 3: 백엔드/웹 통합 서버 제어 (포트 80)
 # ==========================================
 
-function Clean-GarbageFiles {
-    # downloads 폴더 및 임시 디렉터리 내 잔여 가비지 일괄 청소
-    $dirsToClean = @(
-        (Join-Path $PSScriptRoot "downloads"),
-        (Join-Path $PSScriptRoot "downloads\torrent"),
-        (Join-Path $PSScriptRoot "backend\downloads"),
-        (Join-Path $PSScriptRoot "backend\downloads\torrent")
-    )
-    foreach ($d in $dirsToClean) {
-        if (Test-Path $d) {
-            Get-ChildItem -Path $d -Exclude ".gitkeep", ".gitignore" -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-}
-
 function Start-UnifiedServer {
     Ensure-LogDir
-    Clean-GarbageFiles
 
     if (-not (Test-Path ".\frontend")) {
         Write-Host "[ERROR] frontend 디렉터리가 존재하지 않습니다." -ForegroundColor Red
@@ -200,9 +182,8 @@ function Stop-UnifiedServer {
         }
     } catch {}
 
-    # 프로세스 파일 핸들 릴리즈 대기 후 임시 잔여 파일 청소
+    # 프로세스 파일 핸들 릴리즈 대기 (토렌트 다운로드 파일은 사용자 직접 삭제 정책에 따라 보존)
     Start-Sleep -Milliseconds 400
-    Clean-GarbageFiles
 
     Start-Sleep -Milliseconds 500
     if ($stopped -gt 0) {

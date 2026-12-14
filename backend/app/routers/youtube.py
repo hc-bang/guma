@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import uuid
+import threading
 import datetime
 import time
 import urllib.request
@@ -956,6 +958,265 @@ def download_video(url: str, format_type: str = "mp4", background_tasks: Backgro
             )
 
         raise HTTPException(status_code=500, detail=f"유튜브 다운로드 실패: {err_msg}")
+
+
+# ==============================================================================
+# 장시간/대용량 유튜브 영상 안정화 비동기 Job 다운로드 API
+# (Cloudflare 100초 타임아웃 및 fetch/Blob Failed to fetch 원천 차단)
+# ==============================================================================
+DOWNLOAD_JOBS: Dict[str, Dict[str, Any]] = {}
+DOWNLOAD_JOBS_LOCK = threading.Lock()
+JOB_TTL_SECONDS = 1800  # 완료/실패 후 30분 보관 (브라우저 이어받기/재시도 지원)
+
+
+class DownloadStartRequest(BaseModel):
+    url: str
+    format_type: str = "mp4"
+
+
+def _prune_old_jobs():
+    """30분 이상 경과한 완료/실패 다운로드 작업과 임시 파일을 정리합니다."""
+    now = time.time()
+    to_delete = []
+    with DOWNLOAD_JOBS_LOCK:
+        for jid, job in list(DOWNLOAD_JOBS.items()):
+            if job.get("status") in ("ready", "error") and (now - job.get("updated_at", now) > JOB_TTL_SECONDS):
+                to_delete.append((jid, job.get("file_path", "")))
+                del DOWNLOAD_JOBS[jid]
+    for _, fpath in to_delete:
+        if fpath and os.path.exists(fpath):
+            cleanup_file(fpath)
+
+
+def _format_yt_error(err_msg: str) -> str:
+    """yt-dlp 예외 메시지를 사용자 친화적인 원인으로 변환합니다."""
+    if any(k in err_msg for k in ["회원 전용", "가입하여", "subscriber_only", "members-only", "Join this channel"]):
+        return "유튜브 다운로드 불가: 이 영상은 채널 유료 회원(멤버십) 전용 콘텐츠입니다."
+    if any(k in err_msg for k in ["봇이 아님", "Sign in to confirm", "confirm you’re not a bot", "confirm you're not a bot"]):
+        return "유튜브 봇 확인(로그인) 요구: 서버에 youtube_cookies.txt를 배치하거나 yt-dlp를 최신 버전으로 업데이트해 주세요."
+    if "Requested format is not available" in err_msg:
+        return "유튜브 포맷 추출 실패: 서버의 yt-dlp를 최신 버전으로 업데이트(pip install -U yt-dlp)해 주세요."
+    return f"유튜브 다운로드 실패: {err_msg}"
+
+
+def _update_job(job_id: str, **kwargs):
+    with DOWNLOAD_JOBS_LOCK:
+        if job_id in DOWNLOAD_JOBS:
+            DOWNLOAD_JOBS[job_id].update(kwargs)
+            DOWNLOAD_JOBS[job_id]["updated_at"] = time.time()
+
+
+def _run_youtube_download_job(job_id: str, url: str, format_type: str):
+    """백그라운드 워커 스레드에서 yt-dlp 추출 및 ffmpeg 병합을 비동기 실행합니다."""
+    temp_dir = tempfile.gettempdir()
+    out_tmpl = os.path.join(temp_dir, f'guma_yt_{job_id}_%(id)s.%(ext)s')
+    cookiefile = _get_youtube_cookiefile()
+    is_mp3 = (format_type.lower() == "mp3")
+
+    def progress_hook(d: Dict[str, Any]):
+        st = d.get("status")
+        if st == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            pct = int(min(99, round((downloaded / total) * 100))) if total > 0 else 0
+            _update_job(job_id, status="downloading", progress=pct, stage=f"서버 다운로드 중... ({pct}%)")
+        elif st == "finished":
+            _update_job(job_id, status="merging", progress=99, stage="영상/오디오 병합 중...")
+
+    base_ydl_opts: Dict[str, Any] = {
+        'outtmpl': out_tmpl,
+        'quiet': True,
+        'no_warnings': True,
+        'no_check_certificates': True,
+        'progress_hooks': [progress_hook],
+        'extractor_args': {
+            'youtube': {
+                'lang': ['ko']
+            }
+        }
+    }
+    if cookiefile:
+        base_ydl_opts['cookiefile'] = cookiefile
+
+    if is_mp3:
+        primary_opts = {
+            **base_ydl_opts,
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+        }
+        if FFMPEG_PATH:
+            primary_opts['ffmpeg_location'] = FFMPEG_PATH
+            primary_opts['postprocessors'] = [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '192',
+            }]
+        media_type = "audio/mpeg"
+        default_ext = "mp3"
+    else:
+        primary_opts = {
+            **base_ydl_opts,
+            'format': 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
+            'merge_output_format': 'mp4',
+        }
+        if FFMPEG_PATH:
+            primary_opts['ffmpeg_location'] = FFMPEG_PATH
+        media_type = "video/mp4"
+        default_ext = "mp4"
+
+    attempts = [
+        ("1차(기본 전략)", primary_opts),
+        ("2차(tv/web_safari/mweb)", {
+            **primary_opts,
+            'format': 'ba/bestaudio/best' if is_mp3 else 'best[height<=1080]/bestvideo*+bestaudio/best',
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['tv_embedded', 'web_safari', 'mweb'],
+                    'lang': ['ko']
+                }
+            }
+        }),
+        ("3차(android/ios 안전 폴백)", {
+            **primary_opts,
+            'format': 'ba/bestaudio/best' if is_mp3 else '18/best[height<=1080]/best',
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android', 'ios'],
+                    'lang': ['ko']
+                }
+            }
+        }),
+    ]
+
+    try:
+        _update_job(job_id, status="downloading", progress=0, stage="영상 정보 추출 중...")
+        info = None
+        downloaded_file = ""
+        last_err: Optional[Exception] = None
+
+        for label, opts in attempts:
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    downloaded_file = ydl.prepare_filename(info)
+                break
+            except Exception as attempt_err:
+                last_err = attempt_err
+                print(f"[YouTube Job {job_id}] {label} 실패: {attempt_err}")
+                if any(k in str(attempt_err) for k in ["회원 전용", "가입하여", "subscriber_only", "members-only", "Join this channel"]):
+                    raise attempt_err
+
+        if info is None:
+            raise last_err or RuntimeError("유튜브 영상 추출에 실패했습니다.")
+
+        title = info.get("title", "video").replace("/", "_").replace("\\", "_")
+
+        if is_mp3 and FFMPEG_PATH:
+            base_name, _ = os.path.splitext(downloaded_file)
+            if os.path.exists(base_name + ".mp3"):
+                downloaded_file = base_name + ".mp3"
+        elif not is_mp3:
+            base_name, _ = os.path.splitext(downloaded_file)
+            if os.path.exists(base_name + ".mp4"):
+                downloaded_file = base_name + ".mp4"
+
+        if not downloaded_file or not os.path.exists(downloaded_file):
+            files = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f.startswith(f"guma_yt_{job_id}_")]
+            if files:
+                downloaded_file = files[0]
+            else:
+                raise RuntimeError("다운로드된 결과 파일을 찾을 수 없습니다.")
+
+        clean_filename = f"{title}.{default_ext}"
+        _update_job(
+            job_id,
+            status="ready",
+            progress=100,
+            stage="준비 완료!",
+            file_path=downloaded_file,
+            filename=clean_filename,
+            media_type=media_type,
+        )
+    except Exception as e:
+        err_msg = _format_yt_error(str(e))
+        print(f"[YouTube Job {job_id} Error]: {e}")
+        _update_job(job_id, status="error", stage="오류 발생", error=err_msg)
+
+
+@router.post("/download/start")
+def start_download_job(req: DownloadStartRequest):
+    """비동기 유튜브 다운로드 작업을 백그라운드에서 시작하고 즉시 job_id를 반환합니다."""
+    if not req.url:
+        raise HTTPException(status_code=400, detail="유효한 유튜브 URL이 필요합니다.")
+
+    _prune_old_jobs()
+    job_id = uuid.uuid4().hex[:12]
+    now = time.time()
+    with DOWNLOAD_JOBS_LOCK:
+        DOWNLOAD_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "stage": "작업 대기 중...",
+            "file_path": "",
+            "filename": "",
+            "media_type": "video/mp4",
+            "error": "",
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    t = threading.Thread(
+        target=_run_youtube_download_job,
+        args=(job_id, req.url, req.format_type),
+        daemon=True,
+        name=f"yt-dl-{job_id}"
+    )
+    t.start()
+    return {"success": True, "job_id": job_id}
+
+
+@router.get("/download/status/{job_id}")
+def get_download_job_status(job_id: str):
+    """비동기 유튜브 다운로드 작업의 현재 진행 상태를 반환합니다."""
+    with DOWNLOAD_JOBS_LOCK:
+        job = DOWNLOAD_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="다운로드 작업을 찾을 수 없습니다.")
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "progress": job["progress"],
+            "stage": job["stage"],
+            "filename": job["filename"],
+            "error": job["error"],
+        }
+
+
+@router.get("/download/file/{job_id}")
+def get_download_job_file(job_id: str):
+    """준비가 완료된 유튜브 파일을 브라우저 네이티브 다운로드(Range 이어받기 지원)로 전송합니다."""
+    with DOWNLOAD_JOBS_LOCK:
+        job = DOWNLOAD_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="만료되었거나 존재하지 않는 다운로드 작업입니다.")
+        status = job["status"]
+        file_path = job["file_path"]
+        filename = job["filename"]
+        media_type = job["media_type"]
+
+    if status != "ready" or not file_path or not os.path.isfile(file_path):
+        raise HTTPException(status_code=400, detail="아직 파일이 준비되지 않았습니다.")
+
+    quoted_filename = urllib.parse.quote(filename)
+    return FileResponse(
+        path=file_path,
+        filename=filename,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{quoted_filename}\"; filename*=UTF-8''{quoted_filename}",
+            "Cache-Control": "no-store",
+        }
+    )
 
 
 

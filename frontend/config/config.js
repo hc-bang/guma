@@ -1053,38 +1053,120 @@ setScMode('list');
 setEgMode('list');
 setYtMode('list');
 
-// 탭 바 좌측 기기(프로필) 선택 드롭다운 초기화
+// 탭 바 좌측 기기(프로필) 선택 드롭다운 및 추가/이름변경/삭제 초기화
 async function initProfileTabSelector() {
   const sel = $('#configProfileSelect');
+  const btnAdd = $('#btnProfileAdd');
+  const btnRename = $('#btnProfileRename');
+  const btnDelete = $('#btnProfileDelete');
   if (!sel) return;
 
   let profiles = [];
-  if (window.GumaCore && window.GumaCore.loadProfiles) {
-    profiles = await window.GumaCore.loadProfiles();
-  } else {
-    profiles = [
-      { id: 'default', name: '기본 (PC)', icon: '🖥️' },
-      { id: 'mobile',  name: '모바일',    icon: '📱' }
-    ];
+
+  async function renderOptions(activeIdOverride) {
+    if (window.GumaCore && window.GumaCore.loadProfiles) {
+      profiles = await window.GumaCore.loadProfiles();
+    } else {
+      profiles = [
+        { id: 'default', name: '기본 (PC)', icon: '🖥️', is_default: true },
+        { id: 'mobile',  name: '모바일',    icon: '📱', is_default: false }
+      ];
+    }
+
+    let curProfileId = activeIdOverride || (window.GumaCore && window.GumaCore.getActiveProfile()) || localStorage.getItem('guma_active_profile') || 'default';
+    if (!profiles.some(p => p.id === curProfileId)) {
+      curProfileId = profiles[0]?.id || 'default';
+      if (window.GumaCore) window.GumaCore.setActiveProfile(curProfileId);
+      else localStorage.setItem('guma_active_profile', curProfileId);
+    }
+
+    sel.innerHTML = '';
+    profiles.forEach(p => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.icon || '🏷️'} ${p.name}`;
+      if (p.id === curProfileId) opt.selected = true;
+      sel.appendChild(opt);
+    });
+
+    const curObj = profiles.find(p => p.id === curProfileId);
+    if (btnDelete) {
+      const isProtected = !curObj || curObj.id === 'default' || curObj.is_default;
+      btnDelete.style.display = isProtected ? 'none' : 'inline-flex';
+    }
   }
 
-  const curProfileId = (window.GumaCore && window.GumaCore.getActiveProfile()) || localStorage.getItem('guma_active_profile') || 'default';
-  sel.innerHTML = '';
-  profiles.forEach(p => {
-    const opt = document.createElement('option');
-    opt.value = p.id;
-    opt.textContent = `${p.icon || '🏷️'} ${p.name}`;
-    if (p.id === curProfileId) opt.selected = true;
-    sel.appendChild(opt);
-  });
+  await renderOptions();
+
+  const reloadCurrentTab = () => {
+    const activeTab = document.querySelector('.tab.active')?.getAttribute('data-tab') || 'top';
+    window.location.href = `?tab=${activeTab}`;
+  };
 
   sel.addEventListener('change', () => {
     const nextId = sel.value;
     if (window.GumaCore) window.GumaCore.setActiveProfile(nextId);
     else localStorage.setItem('guma_active_profile', nextId);
-    const activeTab = document.querySelector('.tab.active')?.getAttribute('data-tab') || 'top';
-    window.location.href = `?tab=${activeTab}`;
+    reloadCurrentTab();
   });
+
+  if (btnAdd) {
+    btnAdd.addEventListener('click', async () => {
+      const inputName = prompt('새로 추가할 프로필 이름을 입력하세요 (예: 회사, 태블릿, 거실):', '');
+      if (!inputName || !inputName.trim()) return;
+      try {
+        const res = await window.GumaCore.createProfile(inputName.trim());
+        const newId = res?.profile?.id;
+        if (newId) {
+          window.GumaCore.setActiveProfile(newId);
+        }
+        alert(`'${inputName.trim()}' 프로필이 추가되었습니다.`);
+        reloadCurrentTab();
+      } catch (e) {
+        alert(`프로필 추가 오류:\n${e.message}`);
+      }
+    });
+  }
+
+  if (btnRename) {
+    btnRename.addEventListener('click', async () => {
+      const curId = sel.value;
+      const curObj = profiles.find(p => p.id === curId);
+      const curName = curObj ? curObj.name : curId;
+      const nextName = prompt('변경할 프로필 이름을 입력하세요:', curName);
+      if (!nextName || !nextName.trim() || nextName.trim() === curName) return;
+      try {
+        await window.GumaCore.renameProfile(curId, nextName.trim());
+        await renderOptions(curId);
+        alert(`프로필 이름이 '${nextName.trim()}'(으)로 변경되었습니다.`);
+      } catch (e) {
+        alert(`이름 변경 오류:\n${e.message}`);
+      }
+    });
+  }
+
+  if (btnDelete) {
+    btnDelete.addEventListener('click', async () => {
+      const curId = sel.value;
+      const curObj = profiles.find(p => p.id === curId);
+      const curName = curObj ? curObj.name : curId;
+      if (curId === 'default' || curObj?.is_default) {
+        alert('기본 프로필은 삭제할 수 없습니다.');
+        return;
+      }
+      if (!confirm(`'${curName}' 프로필과 이 프로필에 저장된 모든 북마크/채널 설정을 삭제하시겠습니까?`)) {
+        return;
+      }
+      try {
+        await window.GumaCore.deleteProfile(curId);
+        window.GumaCore.setActiveProfile('default');
+        alert(`'${curName}' 프로필이 삭제되었습니다.`);
+        reloadCurrentTab();
+      } catch (e) {
+        alert(`프로필 삭제 오류:\n${e.message}`);
+      }
+    });
+  }
 }
 
 async function initConfigPage() {

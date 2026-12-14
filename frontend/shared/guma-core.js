@@ -200,6 +200,17 @@
     }
   }
 
+  function _mapAndCacheProfiles(rawProfiles) {
+    const mapped = rawProfiles.map(p => ({
+      id: p.id,
+      name: p.name,
+      icon: p.id === 'default' ? '🖥️' : (p.id === 'mobile' ? '📱' : '🏷️'),
+      is_default: !!p.is_default
+    }));
+    try { localStorage.setItem(STORAGE_KEYS.PROFILES_CACHE, JSON.stringify(mapped)); } catch {}
+    return mapped;
+  }
+
   /**
    * 백엔드(Neon DB)로부터 등록된 모든 프로필 목록을 동적으로 조회합니다.
    * 네트워크 실패 시 로컬 캐시 또는 안전한 최소 기본값을 반환합니다.
@@ -214,19 +225,12 @@
     try {
       const controller = new AbortController();
       const tid = setTimeout(() => controller.abort(), 3000);
-      const res = await fetch(`${apiBase}/api/profiles`, { signal: controller.signal });
+      const res = await fetch(`${apiBase}/api/profiles`, { signal: controller.signal, cache: 'no-store' });
       clearTimeout(tid);
       if (res.ok) {
         const json = await res.json();
         if (json.success && Array.isArray(json.profiles) && json.profiles.length > 0) {
-          const mapped = json.profiles.map(p => ({
-            id: p.id,
-            name: p.name,
-            icon: p.id === 'default' ? '🖥️' : (p.id === 'mobile' ? '📱' : '🏷️'),
-            is_default: !!p.is_default
-          }));
-          try { localStorage.setItem(STORAGE_KEYS.PROFILES_CACHE, JSON.stringify(mapped)); } catch {}
-          return mapped;
+          return _mapAndCacheProfiles(json.profiles);
         }
       }
     } catch (e) {}
@@ -241,6 +245,49 @@
     ];
   }
 
+  async function createProfile(name) {
+    const apiBase = await ensureApiBase();
+    const res = await fetch(`${apiBase}/api/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.success) {
+      throw new Error(json.detail || '프로필 생성에 실패했습니다.');
+    }
+    if (Array.isArray(json.profiles)) _mapAndCacheProfiles(json.profiles);
+    return json;
+  }
+
+  async function renameProfile(profileId, name) {
+    const apiBase = await ensureApiBase();
+    const res = await fetch(`${apiBase}/api/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.success) {
+      throw new Error(json.detail || '프로필 이름 변경에 실패했습니다.');
+    }
+    if (Array.isArray(json.profiles)) _mapAndCacheProfiles(json.profiles);
+    return json;
+  }
+
+  async function deleteProfile(profileId) {
+    const apiBase = await ensureApiBase();
+    const res = await fetch(`${apiBase}/api/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE'
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.success) {
+      throw new Error(json.detail || '프로필 삭제에 실패했습니다.');
+    }
+    if (Array.isArray(json.profiles)) _mapAndCacheProfiles(json.profiles);
+    return json;
+  }
+
   // 전역 GumaCore 네임스페이스 등록
   window.GumaCore = {
     isLocal: isLocalEnvironment,
@@ -251,7 +298,10 @@
     setActiveProfile: setActiveProfileId,
     fetchProfileConfig: fetchProfileConfig,
     saveProfileConfig: saveProfileConfig,
-    loadProfiles: loadProfiles
+    loadProfiles: loadProfiles,
+    createProfile: createProfile,
+    renameProfile: renameProfile,
+    deleteProfile: deleteProfile
   };
 
 })(window);

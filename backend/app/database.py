@@ -96,16 +96,23 @@ def init_db():
                 ALTER TABLE torrent_trackers DROP COLUMN IF EXISTS is_active;
             """)
 
-            # 불필요한 work(업무용) 프로필 삭제
-            cur.execute("DELETE FROM profiles WHERE id = 'work';")
-
-            # 기본 프로필 (default, mobile) 등록 및 갱신
-            cur.execute("""
-                INSERT INTO profiles (id, name, is_default) VALUES
-                ('default', '기본 (PC)', TRUE),
-                ('mobile', '모바일', FALSE)
-                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, is_default = EXCLUDED.is_default;
-            """)
+            # 최초 설치 시(프로필이 비어있을 때) 기본 프로필(default, mobile) 등록
+            # 사용자가 변경한 프로필 이름이나 삭제 상태를 서버 재시작 시 덮어쓰지 않음
+            cur.execute("SELECT COUNT(*) FROM profiles;")
+            prof_count = cur.fetchone()[0]
+            if prof_count == 0:
+                cur.execute("""
+                    INSERT INTO profiles (id, name, is_default) VALUES
+                    ('default', '기본 (PC)', TRUE),
+                    ('mobile', '모바일', FALSE)
+                    ON CONFLICT (id) DO NOTHING;
+                """)
+            else:
+                # 최소한 default 프로필 존재만 보장 (이름은 절대 덮어쓰지 않음)
+                cur.execute("""
+                    INSERT INTO profiles (id, name, is_default) VALUES ('default', '기본 (PC)', TRUE)
+                    ON CONFLICT (id) DO NOTHING;
+                """)
 
             # 신규 설치 시(설정 데이터가 없을 때) database/seed.sql을 실행하여 초기 시드 주입
             cur.execute("SELECT COUNT(*) FROM profile_configs;")
@@ -149,6 +156,88 @@ def list_profiles() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"[DB] list_profiles 실패: {e}")
         return []
+    finally:
+        if conn and pool_obj:
+            pool_obj.putconn(conn)
+
+
+def create_profile(profile_id: str, name: str) -> Optional[Dict[str, Any]]:
+    """새 프로필을 생성하고 생성된 프로필 정보를 반환합니다."""
+    pool_obj = get_connection_pool()
+    if not pool_obj:
+        return None
+    conn = None
+    try:
+        conn = pool_obj.getconn()
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT 1 FROM profiles WHERE id = %s;", (profile_id,))
+            if cur.fetchone():
+                return None
+            cur.execute("""
+                INSERT INTO profiles (id, name, is_default)
+                VALUES (%s, %s, FALSE)
+                RETURNING id, name, is_default, updated_at;
+            """, (profile_id, name))
+            row = cur.fetchone()
+            conn.commit()
+            return dict(row) if row else None
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        logger.error(f"[DB] create_profile 실패 ({profile_id}, {name}): {e}")
+        return None
+    finally:
+        if conn and pool_obj:
+            pool_obj.putconn(conn)
+
+
+def rename_profile(profile_id: str, new_name: str) -> bool:
+    """기존 프로필의 표시 명칭을 변경합니다."""
+    pool_obj = get_connection_pool()
+    if not pool_obj:
+        return False
+    conn = None
+    try:
+        conn = pool_obj.getconn()
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE profiles
+                SET name = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s;
+            """, (new_name, profile_id))
+            updated = cur.rowcount > 0
+            conn.commit()
+            return updated
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        logger.error(f"[DB] rename_profile 실패 ({profile_id}): {e}")
+        return False
+    finally:
+        if conn and pool_obj:
+            pool_obj.putconn(conn)
+
+
+def delete_profile(profile_id: str) -> bool:
+    """프로필 및 하위 설정을 영구 삭제합니다. (default 기본 프로필 삭제 불가)"""
+    if profile_id == "default":
+        return False
+    pool_obj = get_connection_pool()
+    if not pool_obj:
+        return False
+    conn = None
+    try:
+        conn = pool_obj.getconn()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM profiles WHERE id = %s AND is_default = FALSE;", (profile_id,))
+            deleted = cur.rowcount > 0
+            conn.commit()
+            return deleted
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        logger.error(f"[DB] delete_profile 실패 ({profile_id}): {e}")
+        return False
     finally:
         if conn and pool_obj:
             pool_obj.putconn(conn)

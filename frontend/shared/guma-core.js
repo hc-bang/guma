@@ -102,10 +102,18 @@
   }
 
   /**
-   * 현재 기기에서 활성화된 프로필 ID를 반환합니다. (기본값: 'default')
+   * 현재 기기에서 활성화된 프로필 ID를 반환합니다.
+   * 저장된 값이 없는 신규 기기는 기본(is_default) 프로필을 우선 반환합니다.
    */
   function getActiveProfileId() {
-    return localStorage.getItem(STORAGE_KEYS.ACTIVE_PROFILE) || 'default';
+    const saved = localStorage.getItem(STORAGE_KEYS.ACTIVE_PROFILE);
+    if (saved) return saved;
+    try {
+      const cached = JSON.parse(localStorage.getItem(STORAGE_KEYS.PROFILES_CACHE) || '[]');
+      const def = Array.isArray(cached) ? cached.find(p => p.is_default) : null;
+      if (def && def.id) return def.id;
+    } catch {}
+    return 'default';
   }
 
   /**
@@ -204,7 +212,7 @@
     const mapped = rawProfiles.map(p => ({
       id: p.id,
       name: p.name,
-      icon: p.id === 'default' ? '🖥️' : (p.id === 'mobile' ? '📱' : '🏷️'),
+      icon: p.is_default ? '⭐' : (p.id === 'mobile' ? '📱' : '🏷️'),
       is_default: !!p.is_default
     }));
     try { localStorage.setItem(STORAGE_KEYS.PROFILES_CACHE, JSON.stringify(mapped)); } catch {}
@@ -275,6 +283,19 @@
     return json;
   }
 
+  async function setDefaultProfile(profileId) {
+    const apiBase = await ensureApiBase();
+    const res = await fetch(`${apiBase}/api/profiles/${encodeURIComponent(profileId)}/default`, {
+      method: 'PATCH'
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.success) {
+      throw new Error(json.detail || '기본 프로필 지정에 실패했습니다.');
+    }
+    if (Array.isArray(json.profiles)) _mapAndCacheProfiles(json.profiles);
+    return json;
+  }
+
   async function deleteProfile(profileId) {
     const apiBase = await ensureApiBase();
     const res = await fetch(`${apiBase}/api/profiles/${encodeURIComponent(profileId)}`, {
@@ -301,6 +322,7 @@
     loadProfiles: loadProfiles,
     createProfile: createProfile,
     renameProfile: renameProfile,
+    setDefaultProfile: setDefaultProfile,
     deleteProfile: deleteProfile
   };
 

@@ -11,12 +11,12 @@ from typing import Optional, List, Dict, Any
 
 try:
     from app.database import (
-        list_profiles, create_profile, rename_profile, delete_profile,
+        list_profiles, create_profile, rename_profile, set_default_profile, delete_profile,
         get_profile_config, set_profile_config, is_db_available
     )
 except ImportError:
     from backend.app.database import (
-        list_profiles, create_profile, rename_profile, delete_profile,
+        list_profiles, create_profile, rename_profile, set_default_profile, delete_profile,
         get_profile_config, set_profile_config, is_db_available
     )
 
@@ -93,18 +93,30 @@ def update_profile_name(profile_id: str, req: RenameProfileRequest):
         "profiles": list_profiles()
     }
 
-@router.delete("/profiles/{profile_id}")
-def remove_profile(profile_id: str):
-    """프로필을 삭제합니다. (default 기본 프로필은 삭제 보호)"""
+@router.patch("/profiles/{profile_id}/default")
+def make_default_profile(profile_id: str):
+    """특정 프로필을 전역 기본 프로필로 지정합니다."""
     if not is_db_available():
         raise HTTPException(status_code=503, detail="Neon DB에 연결할 수 없습니다.")
 
-    if profile_id == "default":
-        raise HTTPException(status_code=400, detail="기본(default) 프로필은 삭제할 수 없습니다.")
+    ok = set_default_profile(profile_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="해당 프로필을 찾을 수 없거나 기본 프로필 설정에 실패했습니다.")
+
+    return {
+        "success": True,
+        "profiles": list_profiles()
+    }
+
+@router.delete("/profiles/{profile_id}")
+def remove_profile(profile_id: str):
+    """프로필을 삭제합니다. (현재 기본 프로필은 삭제 보호)"""
+    if not is_db_available():
+        raise HTTPException(status_code=503, detail="Neon DB에 연결할 수 없습니다.")
 
     ok = delete_profile(profile_id)
     if not ok:
-        raise HTTPException(status_code=404, detail="해당 프로필을 찾을 수 없거나 삭제할 수 없습니다.")
+        raise HTTPException(status_code=400, detail="기본 프로필은 삭제할 수 없거나 해당 프로필을 찾을 수 없습니다.")
 
     return {
         "success": True,

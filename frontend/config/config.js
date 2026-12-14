@@ -1056,6 +1056,7 @@ setYtMode('list');
 // 탭 바 좌측 기기(프로필) 선택 드롭다운 및 추가/이름변경/삭제 초기화
 async function initProfileTabSelector() {
   const sel = $('#configProfileSelect');
+  const btnDefault = $('#btnProfileDefault');
   const btnAdd = $('#btnProfileAdd');
   const btnRename = $('#btnProfileRename');
   const btnDelete = $('#btnProfileDelete');
@@ -1090,9 +1091,14 @@ async function initProfileTabSelector() {
     });
 
     const curObj = profiles.find(p => p.id === curProfileId);
+    const isDef = !curObj || !!curObj.is_default;
+    if (btnDefault) {
+      btnDefault.textContent = isDef ? '★' : '☆';
+      btnDefault.classList.toggle('is-default', isDef);
+      btnDefault.title = isDef ? '현재 기본 프로필입니다' : '이 프로필을 기본 프로필로 지정';
+    }
     if (btnDelete) {
-      const isProtected = !curObj || curObj.id === 'default' || curObj.is_default;
-      btnDelete.style.display = isProtected ? 'none' : 'inline-flex';
+      btnDelete.style.display = isDef ? 'none' : 'inline-flex';
     }
   }
 
@@ -1109,6 +1115,27 @@ async function initProfileTabSelector() {
     else localStorage.setItem('guma_active_profile', nextId);
     reloadCurrentTab();
   });
+
+  if (btnDefault) {
+    btnDefault.addEventListener('click', async () => {
+      const curId = sel.value;
+      const curObj = profiles.find(p => p.id === curId);
+      if (curObj?.is_default) {
+        alert(`'${curObj.name}'은(는) 이미 기본 프로필입니다.`);
+        return;
+      }
+      if (!confirm(`'${curObj ? curObj.name : curId}' 프로필을 기본 프로필로 지정하시겠습니까?\n(새 기기 접속 시 이 프로필이 자동 선택됩니다.)`)) {
+        return;
+      }
+      try {
+        await window.GumaCore.setDefaultProfile(curId);
+        await renderOptions(curId);
+        alert(`'${curObj ? curObj.name : curId}'이(가) 기본 프로필로 지정되었습니다.`);
+      } catch (e) {
+        alert(`기본 프로필 지정 오류:\n${e.message}`);
+      }
+    });
+  }
 
   if (btnAdd) {
     btnAdd.addEventListener('click', async () => {
@@ -1150,16 +1177,17 @@ async function initProfileTabSelector() {
       const curId = sel.value;
       const curObj = profiles.find(p => p.id === curId);
       const curName = curObj ? curObj.name : curId;
-      if (curId === 'default' || curObj?.is_default) {
-        alert('기본 프로필은 삭제할 수 없습니다.');
+      if (curObj?.is_default) {
+        alert('기본 프로필은 삭제할 수 없습니다. 다른 프로필을 먼저 기본으로 지정해 주세요.');
         return;
       }
       if (!confirm(`'${curName}' 프로필과 이 프로필에 저장된 모든 북마크/채널 설정을 삭제하시겠습니까?`)) {
         return;
       }
       try {
-        await window.GumaCore.deleteProfile(curId);
-        window.GumaCore.setActiveProfile('default');
+        const res = await window.GumaCore.deleteProfile(curId);
+        const defProf = (res?.profiles || []).find(p => p.is_default);
+        window.GumaCore.setActiveProfile(defProf?.id || 'default');
         alert(`'${curName}' 프로필이 삭제되었습니다.`);
         reloadCurrentTab();
       } catch (e) {

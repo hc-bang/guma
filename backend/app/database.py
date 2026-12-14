@@ -108,11 +108,13 @@ def init_db():
                     ON CONFLICT (id) DO NOTHING;
                 """)
             else:
-                # 최소한 default 프로필 존재만 보장 (이름은 절대 덮어쓰지 않음)
-                cur.execute("""
-                    INSERT INTO profiles (id, name, is_default) VALUES ('default', '기본 (PC)', TRUE)
-                    ON CONFLICT (id) DO NOTHING;
-                """)
+                # 최소한 1개의 기본 프로필(is_default=TRUE) 존재 보장
+                cur.execute("SELECT COUNT(*) FROM profiles WHERE is_default = TRUE;")
+                if cur.fetchone()[0] == 0:
+                    cur.execute("""
+                        UPDATE profiles SET is_default = TRUE
+                        WHERE id = (SELECT id FROM profiles ORDER BY created_at ASC LIMIT 1);
+                    """)
 
             # 신규 설치 시(설정 데이터가 없을 때) database/seed.sql을 실행하여 초기 시드 주입
             cur.execute("SELECT COUNT(*) FROM profile_configs;")
@@ -218,10 +220,38 @@ def rename_profile(profile_id: str, new_name: str) -> bool:
             pool_obj.putconn(conn)
 
 
-def delete_profile(profile_id: str) -> bool:
-    """프로필 및 하위 설정을 영구 삭제합니다. (default 기본 프로필 삭제 불가)"""
-    if profile_id == "default":
+def set_default_profile(profile_id: str) -> bool:
+    """특정 프로필을 전역 기본 프로필(is_default=TRUE)로 지정합니다."""
+    pool_obj = get_connection_pool()
+    if not pool_obj:
         return False
+    conn = None
+    try:
+        conn = pool_obj.getconn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM profiles WHERE id = %s;", (profile_id,))
+            if not cur.fetchone():
+                return False
+            cur.execute("UPDATE profiles SET is_default = FALSE WHERE is_default = TRUE;")
+            cur.execute("""
+                UPDATE profiles
+                SET is_default = TRUE, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s;
+            """, (profile_id,))
+            conn.commit()
+            return True
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        logger.error(f"[DB] set_default_profile 실패 ({profile_id}): {e}")
+        return False
+    finally:
+        if conn and pool_obj:
+            pool_obj.putconn(conn)
+
+
+def delete_profile(profile_id: str) -> bool:
+    """프로필 및 하위 설정을 영구 삭제합니다. (현재 기본 프로필은 삭제 불가)"""
     pool_obj = get_connection_pool()
     if not pool_obj:
         return False

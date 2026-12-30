@@ -936,25 +936,37 @@
       fsWrap.classList.add('open');
       fsWrap.setAttribute('aria-hidden', 'false');
       document.body.style.overflow = 'hidden';
-      if (statusText) statusText.textContent = '⏳ 실시간 스트림 연결 중... (잠시만 기다려 주세요)';
+      if (statusText) {
+        statusText.textContent = '⏳ 불러오는 중...';
+        statusText.style.display = 'block';
+      }
 
       video.oncanplay = () => {
         if (video.paused) {
           video.play().catch(() => {
-            if (statusText) statusText.textContent = '▶ 준비 완료 — 재생 버튼을 눌러 시작하세요.';
+            if (statusText) {
+              statusText.textContent = '재생 버튼을 눌러 시작하세요.';
+              statusText.style.display = 'block';
+            }
           });
         }
-        if (statusText) statusText.textContent = '▶ 실시간 스트리밍 재생 중 (광고 없음)';
+        if (statusText) statusText.style.display = 'none';
       };
       video.onwaiting = () => {
-        if (statusText) statusText.textContent = '⏳ 버퍼링 중...';
+        if (statusText) {
+          statusText.textContent = '⏳ 버퍼링 중...';
+          statusText.style.display = 'block';
+        }
       };
       video.onplaying = () => {
-        if (statusText) statusText.textContent = '▶ 실시간 스트리밍 재생 중 (광고 없음)';
+        if (statusText) statusText.style.display = 'none';
       };
       video.onerror = () => {
         if (!video.getAttribute('src')) return;
-        if (statusText) statusText.textContent = '⚠️ 스트림 재생 실패 — 잠시 후 다시 누르거나 MP4 다운로드를 이용해 주세요.';
+        if (statusText) {
+          statusText.textContent = '⚠️ 재생 중 오류가 발생했습니다. 다시 시도해 주세요.';
+          statusText.style.display = 'block';
+        }
       };
 
       video.src = streamUrl;

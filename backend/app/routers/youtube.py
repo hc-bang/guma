@@ -13,7 +13,7 @@ from typing import List, Optional, Dict, Any
 import tempfile
 import requests
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, Response
 from pydantic import BaseModel
 import yt_dlp
 
@@ -1301,8 +1301,8 @@ def _resolve_stream_info(clean_url: str, force_refresh: bool = False) -> Dict[st
     if cookiefile:
         base_opts['cookiefile'] = cookiefile
 
+    # android_vr / tv 클라이언트는 PO Token 없이도 4MB 이후 전체 구간 Range 요청이 안정적
     attempts = [
-        ("기본 전략", base_opts),
         ("android_vr/tv", {
             **base_opts,
             'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv']}}
@@ -1311,6 +1311,7 @@ def _resolve_stream_info(clean_url: str, force_refresh: bool = False) -> Dict[st
             **base_opts,
             'extractor_args': {'youtube': {'player_client': ['web_safari', 'mweb']}}
         }),
+        ("기본 전략", base_opts),
     ]
 
     last_err = None
@@ -1353,8 +1354,8 @@ def _resolve_stream_info(clean_url: str, force_refresh: bool = False) -> Dict[st
 def stream_youtube_video(url: str, request: Request):
     """
     유튜브 영상을 디스크 저장 없이 실시간 프록시 스트리밍합니다.
-    - 브라우저가 끝 바이트 없는 'Range: bytes=0-' 요청을 보내더라도 YouTube CDN/Cloudflare 502를
-      방지하기 위해 최대 2MB 단위로 자동 청킹하여 표준 HTTP 206 Partial Content로 응답합니다.
+    - 1MB 단위 청크를 백엔드에서 안전하게 완독한 뒤 HTTP 206 Partial Content로 반환하여
+      전송 도중 YouTube 연결 끊김에 의한 Cloudflare 502 오류를 원천 차단합니다.
     """
     if not url:
         raise HTTPException(status_code=400, detail="유효한 유튜브 URL이 필요합니다.")
@@ -1362,8 +1363,8 @@ def stream_youtube_video(url: str, request: Request):
     clean_url = _normalize_youtube_url(url)
     raw_range = (request.headers.get("range") or "").strip()
 
-    # 최대 청크 크기 2MB (YouTube CDN 및 Cloudflare 터널 502 방지 + 즉각적인 구간 탐색 지원)
-    MAX_CHUNK_BYTES = 2 * 1024 * 1024
+    # 1MB 단위 청크: YouTube 4MB 제한·Cloudflare 502 방지 및 빠른 구간 탐색(Seek) 최적화
+    MAX_CHUNK_BYTES = 1 * 1024 * 1024
 
     start_byte = 0
     end_byte: Optional[int] = None
@@ -1376,61 +1377,63 @@ def stream_youtube_video(url: str, request: Request):
             if e_part.strip().isdigit():
                 end_byte = int(e_part.strip())
 
-    # 끝 바이트가 없거나 2MB보다 큰 범위 요청이면 2MB로 자동 분할
     if end_byte is None or (end_byte - start_byte + 1) > MAX_CHUNK_BYTES:
         end_byte = start_byte + MAX_CHUNK_BYTES - 1
 
     chunked_range = f"bytes={start_byte}-{end_byte}"
 
-    def open_upstream(stream_info: Dict[str, Any]):
+    def fetch_chunk(stream_info: Dict[str, Any]):
         hdrs = dict(stream_info.get("http_headers") or {})
         hdrs.setdefault(
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         )
         hdrs["Range"] = chunked_range
-        return requests.get(stream_info["stream_url"], headers=hdrs, stream=True, timeout=20)
-
-    stream_info = _resolve_stream_info(clean_url, force_refresh=False)
-    upstream = open_upstream(stream_info)
-
-    # 캐시된 직링크가 만료(403/410)되었으면 1회 자동 재추출
-    if upstream.status_code in (403, 410):
-        upstream.close()
-        stream_info = _resolve_stream_info(clean_url, force_refresh=True)
-        upstream = open_upstream(stream_info)
-
-    if upstream.status_code not in (200, 206):
-        status_code = upstream.status_code
-        upstream.close()
-        raise HTTPException(status_code=502, detail=f"유튜브 스트림 연결 실패 (HTTP {status_code})")
-
-    resp_headers: Dict[str, str] = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
-        "X-Accel-Buffering": "no",
-    }
-    for h_key in ("Content-Length", "Content-Range"):
-        val = upstream.headers.get(h_key)
-        if val:
-            resp_headers[h_key] = val
-
-    media_type = upstream.headers.get("Content-Type") or stream_info.get("content_type", "video/mp4")
-
-    def iter_stream():
+        r = requests.get(stream_info["stream_url"], headers=hdrs, timeout=20)
         try:
-            for chunk in upstream.iter_content(chunk_size=131072):
-                if chunk:
-                    yield chunk
+            data = r.content
+            return r.status_code, dict(r.headers), data
         finally:
-            upstream.close()
+            r.close()
 
-    return StreamingResponse(
-        iter_stream(),
-        status_code=upstream.status_code,
-        media_type=media_type,
-        headers=resp_headers,
-    )
+    last_err_detail = ""
+    for attempt in range(2):
+        force = (attempt > 0)
+        stream_info = _resolve_stream_info(clean_url, force_refresh=force)
+        try:
+            status_code, up_headers, body = fetch_chunk(stream_info)
+        except Exception as e:
+            last_err_detail = str(e)
+            continue
+
+        if status_code in (200, 206) and body:
+            resp_headers: Dict[str, str] = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+                "Content-Length": str(len(body)),
+            }
+            cr = up_headers.get("Content-Range") or up_headers.get("content-range")
+            if cr:
+                resp_headers["Content-Range"] = cr
+
+            media_type = (
+                up_headers.get("Content-Type")
+                or up_headers.get("content-type")
+                or stream_info.get("content_type", "video/mp4")
+            )
+            return Response(
+                content=body,
+                status_code=status_code,
+                media_type=media_type,
+                headers=resp_headers,
+            )
+
+        last_err_detail = f"HTTP {status_code}"
+        if status_code not in (403, 410, 429, 500, 502, 503):
+            break
+
+    raise HTTPException(status_code=502, detail=f"유튜브 스트림 연결 실패 ({last_err_detail})")
 
 
 

@@ -270,88 +270,6 @@
       background: color-mix(in srgb, var(--accent, #3b82f6) 26%, var(--btn)) !important;
     }
 
-    /* 전체 화면 시네마 스트리밍 플레이어 오버레이 */
-    .yt-fs-player {
-      display: none;
-      position: fixed;
-      inset: 0;
-      z-index: 2000;
-      background: #000;
-      flex-direction: column;
-    }
-
-    .yt-fs-player.open {
-      display: flex;
-    }
-
-    .yt-fs-topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 10px 16px;
-      background: rgba(15, 18, 25, 0.92);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-      color: #fff;
-      flex-shrink: 0;
-    }
-
-    .yt-fs-title-wrap {
-      min-width: 0;
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .yt-fs-title {
-      font-size: 14px;
-      font-weight: 700;
-      color: #fff;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .yt-fs-status {
-      font-size: 11.5px;
-      color: rgba(255, 255, 255, 0.72);
-    }
-
-    .yt-fs-close-btn {
-      background: rgba(255, 255, 255, 0.12);
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      color: #fff;
-      border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 13px;
-      font-weight: 700;
-      cursor: pointer;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .yt-fs-close-btn:hover {
-      background: rgba(255, 255, 255, 0.24);
-    }
-
-    .yt-fs-stage {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: #000;
-    }
-
-    #yt-embed-iframe {
-      width: 100%;
-      height: 100%;
-      border: none;
-      background: #000;
-      display: block;
-    }
-
     .yt-dl-progress-wrap {
       display: none;
       margin-top: 10px;
@@ -827,25 +745,6 @@
     </div>
   </div>
 
-  <!-- 전체 화면 유튜브 임베드 플레이어 오버레이 -->
-  <div id="yt-fs-player" class="yt-fs-player" aria-hidden="true">
-    <div class="yt-fs-topbar">
-      <div class="yt-fs-title-wrap">
-        <div id="yt-fs-title" class="yt-fs-title">영상 재생</div>
-      </div>
-      <button id="btn-stream-close" type="button" class="yt-fs-close-btn">✕ 닫기</button>
-    </div>
-    <div class="yt-fs-stage">
-      <iframe
-        id="yt-embed-iframe"
-        title="YouTube video player"
-        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-        referrerpolicy="strict-origin-when-cross-origin"
-        allowfullscreen
-      ></iframe>
-    </div>
-  </div>
-
   <div class="yt-container">
     <!-- YouTube Channel Recent Videos (전면 배치) -->
     <div class="yt-channel-section">
@@ -898,60 +797,17 @@
     const analyzeBtn = document.getElementById('yt-analyze');
     const resultCard = document.getElementById('yt-result');
 
-    // URL에서 11자리 유튜브 영상 ID 추출
-    function extractYoutubeVideoId(url) {
-      if (!url) return '';
-      const m = String(url).match(/(?:v=|\/shorts\/|youtu\.be\/|\/embed\/)([a-zA-Z0-9_-]{11})/);
-      return m ? m[1] : '';
-    }
-
-    // 전체 화면 임베드 플레이어 정지 및 닫기
-    function stopStreamPlayer() {
-      const fsWrap = document.getElementById('yt-fs-player');
-      const iframe = document.getElementById('yt-embed-iframe');
-      if (document.fullscreenElement && document.exitFullscreen) {
-        try { document.exitFullscreen().catch(() => {}); } catch {}
-      }
-      if (iframe) {
-        iframe.src = '';
-      }
-      if (fsWrap) {
-        fsWrap.classList.remove('open');
-        fsWrap.setAttribute('aria-hidden', 'true');
-      }
-      if (!ytModal || !ytModal.classList.contains('open')) {
-        document.body.style.overflow = '';
-      }
-    }
-
-    // 전체 화면 유튜브 임베드 즉시 재생 (대기 시간 0, 서버 부하 0)
-    function startStreamPlayer() {
+    // 새 탭으로 유튜브 영상 바로 열기
+    function openYoutubeInNewTab() {
       if (!currentVideoUrl) {
         alert('먼저 영상을 선택하거나 URL을 분석하세요.');
         return;
       }
-      const videoId = extractYoutubeVideoId(currentVideoUrl);
-      if (!videoId) {
-        alert('유효한 유튜브 영상 ID를 찾을 수 없습니다.');
-        return;
-      }
-      const fsWrap = document.getElementById('yt-fs-player');
-      const fsTitle = document.getElementById('yt-fs-title');
-      const iframe = document.getElementById('yt-embed-iframe');
-      if (!fsWrap || !iframe) return;
-
-      const titleText = document.getElementById('yt-card-title')?.textContent?.trim() || '영상 재생';
-      if (fsTitle) fsTitle.textContent = titleText;
-
-      iframe.src = `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1`;
-      fsWrap.classList.add('open');
-      fsWrap.setAttribute('aria-hidden', 'false');
-      document.body.style.overflow = 'hidden';
+      window.open(currentVideoUrl, '_blank', 'noopener,noreferrer');
     }
 
     // 팝업 내부 폼 및 결과 카드 완전 초기화 함수
     function resetModalForm() {
-      stopStreamPlayer();
       currentVideoUrl = '';
       if (urlInput) urlInput.value = '';
       if (clearBtn) clearBtn.style.display = 'none';
@@ -1007,15 +863,8 @@
       });
     }
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        const fsWrap = document.getElementById('yt-fs-player');
-        if (fsWrap && fsWrap.classList.contains('open')) {
-          stopStreamPlayer();
-          return;
-        }
-        if (ytModal && ytModal.classList.contains('open')) {
-          closeModal();
-        }
+      if (e.key === 'Escape' && ytModal && ytModal.classList.contains('open')) {
+        closeModal();
       }
     });
 
@@ -1575,8 +1424,7 @@
       }
     }
 
-    document.getElementById('btn-stream-play').addEventListener('click', startStreamPlayer);
-    document.getElementById('btn-stream-close').addEventListener('click', stopStreamPlayer);
+    document.getElementById('btn-stream-play').addEventListener('click', openYoutubeInNewTab);
     document.getElementById('btn-dl-mp4').addEventListener('click', () => triggerDownload('mp4'));
     document.getElementById('btn-dl-mp3').addEventListener('click', () => triggerDownload('mp3'));
 

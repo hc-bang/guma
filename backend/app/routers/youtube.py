@@ -988,15 +988,113 @@ def _prune_old_jobs():
             cleanup_file(fpath)
 
 
+def _normalize_youtube_url(url: str) -> str:
+    """불필요한 재생목록/트래킹 파라미터를 제거해 단일 영상 표준 URL로 정규화합니다."""
+    raw = (url or "").strip()
+    m = re.search(r'(?:v=|/shorts/|youtu\.be/|/embed/)([a-zA-Z0-9_-]{11})', raw)
+    if m:
+        return f"https://www.youtube.com/watch?v={m.group(1)}"
+    return raw
+
+
 def _format_yt_error(err_msg: str) -> str:
-    """yt-dlp 예외 메시지를 사용자 친화적인 원인으로 변환합니다."""
+    """yt-dlp 예외 메시지를 실제 원인에 맞게 사용자 친화적으로 변환합니다."""
+    low = err_msg.lower()
     if any(k in err_msg for k in ["회원 전용", "가입하여", "subscriber_only", "members-only", "Join this channel"]):
         return "유튜브 다운로드 불가: 이 영상은 채널 유료 회원(멤버십) 전용 콘텐츠입니다."
     if any(k in err_msg for k in ["봇이 아님", "Sign in to confirm", "confirm you’re not a bot", "confirm you're not a bot"]):
-        return "유튜브 봇 확인(로그인) 요구: 서버에 youtube_cookies.txt를 배치하거나 yt-dlp를 최신 버전으로 업데이트해 주세요."
-    if "Requested format is not available" in err_msg:
-        return "유튜브 포맷 추출 실패: 서버의 yt-dlp를 최신 버전으로 업데이트(pip install -U yt-dlp)해 주세요."
+        return "유튜브 봇 확인(로그인) 요구: 서버에 youtube_cookies.txt를 배치하거나 잠시 후 다시 시도해 주세요."
+    if any(k in low for k in ["429", "too many requests", "rate limit", "http error 403"]):
+        return "유튜브 서버 일시적 요청 제한(403/429)이 발생했습니다. 잠시 후 다시 시도해 주세요."
+    if any(k in low for k in ["timed out", "timeout", "connection reset", "temporarily unavailable", "urlopen error"]):
+        return "유튜브 서버 응답이 일시적으로 지연되었습니다. 잠시 후 다시 시도해 주세요."
+    if "requested format is not available" in low:
+        return "유튜브 영상 스트림을 일시적으로 가져오지 못했습니다. 잠시 후 다시 시도해 주세요. (특정 영상 제한 또는 일시적 응답 오류)"
     return f"유튜브 다운로드 실패: {err_msg}"
+
+
+def _build_download_attempts(out_tmpl: str, is_mp3: bool, cookiefile: Optional[str], progress_hooks=None) -> List[tuple]:
+    """
+    간헐적 YouTube 스트림 추출 실패를 서버 내부에서 자동 극복하기 위한
+    4단계 클라이언트 + 포맷 폴백 및 쿨다운(백오프) 전략을 생성합니다.
+    반환: [(라벨, 대기초, ydl_opts), ...]
+    """
+    base_opts: Dict[str, Any] = {
+        'outtmpl': out_tmpl,
+        'quiet': True,
+        'no_warnings': True,
+        'no_check_certificates': True,
+        'cachedir': False,
+        'retries': 5,
+        'fragment_retries': 5,
+        'extractor_retries': 5,
+        'socket_timeout': 20,
+    }
+    if progress_hooks:
+        base_opts['progress_hooks'] = progress_hooks
+    if cookiefile:
+        base_opts['cookiefile'] = cookiefile
+
+    if is_mp3:
+        primary_opts: Dict[str, Any] = {
+            **base_opts,
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+        }
+        if FFMPEG_PATH:
+            primary_opts['ffmpeg_location'] = FFMPEG_PATH
+            primary_opts['postprocessors'] = [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '192',
+            }]
+        fallback_fmt_mid = 'ba/bestaudio/best'
+        fallback_fmt_any = 'ba/bestaudio/best'
+    else:
+        primary_opts = {
+            **base_opts,
+            'format': 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
+            'merge_output_format': 'mp4',
+        }
+        if FFMPEG_PATH:
+            primary_opts['ffmpeg_location'] = FFMPEG_PATH
+        fallback_fmt_mid = 'bestvideo[height<=1080]+bestaudio/best[height<=1080]/b/bv*+ba/best'
+        fallback_fmt_any = 'b/bv*+ba/best'
+
+    return [
+        ("1차(기본 전략)", 0.0, primary_opts),
+        ("2차(android_vr/tv)", 1.5, {
+            **primary_opts,
+            'format': fallback_fmt_mid,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['android_vr', 'tv'],
+                }
+            }
+        }),
+        ("3차(web_safari/mweb)", 2.0, {
+            **primary_opts,
+            'format': fallback_fmt_any,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['web_safari', 'mweb'],
+                }
+            }
+        }),
+        ("4차(기본 전략 무제한 재시도)", 2.5, {
+            **primary_opts,
+            'format': fallback_fmt_any,
+        }),
+    ]
+
+
+def _cleanup_job_temp_files(temp_dir: str, prefix: str):
+    """이전 시도에서 남은 .part 등 부분 임시 파일을 정리합니다."""
+    try:
+        for fname in os.listdir(temp_dir):
+            if fname.startswith(prefix):
+                cleanup_file(os.path.join(temp_dir, fname))
+    except Exception:
+        pass
 
 
 def _update_job(job_id: str, **kwargs):
@@ -1007,11 +1105,15 @@ def _update_job(job_id: str, **kwargs):
 
 
 def _run_youtube_download_job(job_id: str, url: str, format_type: str):
-    """백그라운드 워커 스레드에서 yt-dlp 추출 및 ffmpeg 병합을 비동기 실행합니다."""
+    """백그라운드 워커 스레드에서 yt-dlp 추출 및 ffmpeg 병합을 4단계 자동 재시도로 안정 실행합니다."""
+    clean_url = _normalize_youtube_url(url)
     temp_dir = tempfile.gettempdir()
-    out_tmpl = os.path.join(temp_dir, f'guma_yt_{job_id}_%(id)s.%(ext)s')
+    file_prefix = f"guma_yt_{job_id}_"
+    out_tmpl = os.path.join(temp_dir, f'{file_prefix}%(id)s.%(ext)s')
     cookiefile = _get_youtube_cookiefile()
     is_mp3 = (format_type.lower() == "mp3")
+    media_type = "audio/mpeg" if is_mp3 else "video/mp4"
+    default_ext = "mp3" if is_mp3 else "mp4"
 
     def progress_hook(d: Dict[str, Any]):
         st = d.get("status")
@@ -1023,90 +1125,36 @@ def _run_youtube_download_job(job_id: str, url: str, format_type: str):
         elif st == "finished":
             _update_job(job_id, status="merging", progress=99, stage="영상/오디오 병합 중...")
 
-    base_ydl_opts: Dict[str, Any] = {
-        'outtmpl': out_tmpl,
-        'quiet': True,
-        'no_warnings': True,
-        'no_check_certificates': True,
-        'progress_hooks': [progress_hook],
-        'extractor_args': {
-            'youtube': {
-                'lang': ['ko']
-            }
-        }
-    }
-    if cookiefile:
-        base_ydl_opts['cookiefile'] = cookiefile
-
-    if is_mp3:
-        primary_opts = {
-            **base_ydl_opts,
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
-        }
-        if FFMPEG_PATH:
-            primary_opts['ffmpeg_location'] = FFMPEG_PATH
-            primary_opts['postprocessors'] = [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '192',
-            }]
-        media_type = "audio/mpeg"
-        default_ext = "mp3"
-    else:
-        primary_opts = {
-            **base_ydl_opts,
-            'format': 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
-            'merge_output_format': 'mp4',
-        }
-        if FFMPEG_PATH:
-            primary_opts['ffmpeg_location'] = FFMPEG_PATH
-        media_type = "video/mp4"
-        default_ext = "mp4"
-
-    attempts = [
-        ("1차(기본 전략)", primary_opts),
-        ("2차(tv/web_safari/mweb)", {
-            **primary_opts,
-            'format': 'ba/bestaudio/best' if is_mp3 else 'best[height<=1080]/bestvideo*+bestaudio/best',
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['tv_embedded', 'web_safari', 'mweb'],
-                    'lang': ['ko']
-                }
-            }
-        }),
-        ("3차(android/ios 안전 폴백)", {
-            **primary_opts,
-            'format': 'ba/bestaudio/best' if is_mp3 else '18/best[height<=1080]/best',
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['android', 'ios'],
-                    'lang': ['ko']
-                }
-            }
-        }),
-    ]
+    attempts = _build_download_attempts(out_tmpl, is_mp3, cookiefile, progress_hooks=[progress_hook])
 
     try:
         _update_job(job_id, status="downloading", progress=0, stage="영상 정보 추출 중...")
         info = None
         downloaded_file = ""
-        last_err: Optional[Exception] = None
+        attempt_errors: List[str] = []
 
-        for label, opts in attempts:
+        for idx, (label, delay_sec, opts) in enumerate(attempts, start=1):
+            if delay_sec > 0:
+                _update_job(job_id, status="downloading", progress=0, stage=f"자동 재시도 중 ({idx}/{len(attempts)})...")
+                time.sleep(delay_sec)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
+                    info = ydl.extract_info(clean_url, download=True)
                     downloaded_file = ydl.prepare_filename(info)
                 break
             except Exception as attempt_err:
-                last_err = attempt_err
-                print(f"[YouTube Job {job_id}] {label} 실패: {attempt_err}")
-                if any(k in str(attempt_err) for k in ["회원 전용", "가입하여", "subscriber_only", "members-only", "Join this channel"]):
+                err_str = str(attempt_err)
+                attempt_errors.append(f"{label}: {err_str}")
+                print(f"[YouTube Job {job_id}] {label} 실패: {err_str}")
+                _cleanup_job_temp_files(temp_dir, file_prefix)
+                # 멤버십 전용 영상은 재시도 불필요
+                if any(k in err_str for k in ["회원 전용", "가입하여", "subscriber_only", "members-only", "Join this channel"]):
                     raise attempt_err
 
         if info is None:
-            raise last_err or RuntimeError("유튜브 영상 추출에 실패했습니다.")
+            # 1차 원인과 마지막 원인을 종합해 정확한 메시지 생성 (3차 폴백 오류로 1차 진짜 원인이 가려지지 않도록 함)
+            primary_err = attempt_errors[0] if attempt_errors else "유튜브 영상 추출에 실패했습니다."
+            raise RuntimeError(primary_err)
 
         title = info.get("title", "video").replace("/", "_").replace("\\", "_")
 
@@ -1120,7 +1168,10 @@ def _run_youtube_download_job(job_id: str, url: str, format_type: str):
                 downloaded_file = base_name + ".mp4"
 
         if not downloaded_file or not os.path.exists(downloaded_file):
-            files = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f.startswith(f"guma_yt_{job_id}_")]
+            files = [
+                os.path.join(temp_dir, f) for f in os.listdir(temp_dir)
+                if f.startswith(file_prefix) and not f.endswith(".part")
+            ]
             if files:
                 downloaded_file = files[0]
             else:

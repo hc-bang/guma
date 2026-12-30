@@ -11,8 +11,9 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional, Dict, Any
 import tempfile
-from fastapi import APIRouter, HTTPException, BackgroundTasks
-from fastapi.responses import FileResponse
+import requests
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 import yt_dlp
 
@@ -1267,6 +1268,148 @@ def get_download_job_file(job_id: str):
             "Content-Disposition": f"attachment; filename=\"{quoted_filename}\"; filename*=UTF-8''{quoted_filename}",
             "Cache-Control": "no-store",
         }
+    )
+
+
+# ==============================================================================
+# 광고 없는 실시간 유튜브 스트리밍 프록시 API (HTTP Range 탐색 100% 지원)
+# ==============================================================================
+STREAM_URL_CACHE: Dict[str, Dict[str, Any]] = {}
+STREAM_CACHE_LOCK = threading.Lock()
+STREAM_CACHE_TTL = 1800  # 30분 캐시 (탐색/Seek 시 재추출 없이 즉시 반응)
+
+
+def _resolve_stream_info(clean_url: str, force_refresh: bool = False) -> Dict[str, Any]:
+    """영상+오디오 합본(Progressive) 스트림 직링크를 추출하고 30분간 캐싱합니다."""
+    now = time.time()
+    if not force_refresh:
+        with STREAM_CACHE_LOCK:
+            cached = STREAM_URL_CACHE.get(clean_url)
+            if cached and cached.get("expires_at", 0) > now:
+                return cached
+
+    cookiefile = _get_youtube_cookiefile()
+    base_opts: Dict[str, Any] = {
+        'quiet': True,
+        'no_warnings': True,
+        'no_check_certificates': True,
+        'cachedir': False,
+        'extractor_retries': 3,
+        'socket_timeout': 15,
+        'format': 'best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/18/best',
+    }
+    if cookiefile:
+        base_opts['cookiefile'] = cookiefile
+
+    attempts = [
+        ("기본 전략", base_opts),
+        ("android_vr/tv", {
+            **base_opts,
+            'extractor_args': {'youtube': {'player_client': ['android_vr', 'tv']}}
+        }),
+        ("web_safari/mweb", {
+            **base_opts,
+            'extractor_args': {'youtube': {'player_client': ['web_safari', 'mweb']}}
+        }),
+    ]
+
+    last_err = None
+    for label, opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(clean_url, download=False)
+                stream_url = info.get("url")
+                if not stream_url:
+                    # requested_formats 또는 formats에서 합본 스트림 탐색
+                    fmts = info.get("formats") or []
+                    prog = [
+                        f for f in fmts
+                        if f.get("url") and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")
+                    ]
+                    if prog:
+                        prog.sort(key=lambda x: (x.get("height") or 0, x.get("tbr") or 0), reverse=True)
+                        stream_url = prog[0]["url"]
+                        info = prog[0]
+                if stream_url:
+                    ext = (info.get("ext") or "mp4").lower()
+                    ctype = "video/mp4" if ext == "mp4" else (f"video/{ext}" if ext in ("webm", "ogg") else "video/mp4")
+                    result = {
+                        "stream_url": stream_url,
+                        "http_headers": info.get("http_headers") or {},
+                        "content_type": ctype,
+                        "expires_at": now + STREAM_CACHE_TTL,
+                    }
+                    with STREAM_CACHE_LOCK:
+                        STREAM_URL_CACHE[clean_url] = result
+                    return result
+        except Exception as e:
+            last_err = e
+            print(f"[YouTube Stream] {label} 추출 실패: {e}")
+
+    raise HTTPException(status_code=502, detail=_format_yt_error(str(last_err or "스트림 URL 추출 실패")))
+
+
+@router.get("/stream")
+def stream_youtube_video(url: str, request: Request):
+    """
+    유튜브 영상을 디스크 저장 없이 실시간 프록시 스트리밍합니다.
+    브라우저의 HTTP Range 헤더를 그대로 중계하여 구간 탐색(Seek) 및 즉시 재생을 지원합니다.
+    """
+    if not url:
+        raise HTTPException(status_code=400, detail="유효한 유튜브 URL이 필요합니다.")
+
+    clean_url = _normalize_youtube_url(url)
+    range_header = request.headers.get("range")
+
+    def open_upstream(stream_info: Dict[str, Any]):
+        hdrs = dict(stream_info.get("http_headers") or {})
+        hdrs.setdefault(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        )
+        if range_header:
+            hdrs["Range"] = range_header
+        return requests.get(stream_info["stream_url"], headers=hdrs, stream=True, timeout=20)
+
+    stream_info = _resolve_stream_info(clean_url, force_refresh=False)
+    upstream = open_upstream(stream_info)
+
+    # 캐시된 직링크가 만료(403/410)되었으면 1회 자동 재추출
+    if upstream.status_code in (403, 410):
+        upstream.close()
+        stream_info = _resolve_stream_info(clean_url, force_refresh=True)
+        upstream = open_upstream(stream_info)
+
+    if upstream.status_code not in (200, 206):
+        status_code = upstream.status_code
+        upstream.close()
+        raise HTTPException(status_code=502, detail=f"유튜브 스트림 연결 실패 (HTTP {status_code})")
+
+    resp_headers: Dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+    }
+    for h_key in ("Content-Length", "Content-Range"):
+        val = upstream.headers.get(h_key)
+        if val:
+            resp_headers[h_key] = val
+
+    media_type = upstream.headers.get("Content-Type") or stream_info.get("content_type", "video/mp4")
+
+    def iter_stream():
+        try:
+            for chunk in upstream.iter_content(chunk_size=262144):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return StreamingResponse(
+        iter_stream(),
+        status_code=upstream.status_code,
+        media_type=media_type,
+        headers=resp_headers,
     )
 
 

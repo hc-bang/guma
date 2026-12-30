@@ -192,6 +192,10 @@
         white-space: nowrap;
       }
 
+      .yt-btn-play {
+        grid-column: 1 / -1;
+      }
+
       .yt-dl-progress-wrap {
         margin-top: 8px;
         padding: 7px 9px;
@@ -254,6 +258,56 @@
     .yt-actions {
       display: flex;
       gap: 10px;
+    }
+
+    .yt-btn-play {
+      background: color-mix(in srgb, var(--accent, #3b82f6) 16%, var(--btn)) !important;
+      border-color: color-mix(in srgb, var(--accent, #3b82f6) 45%, var(--border)) !important;
+      color: var(--accent, #3b82f6) !important;
+    }
+
+    .yt-btn-play:hover {
+      background: color-mix(in srgb, var(--accent, #3b82f6) 26%, var(--btn)) !important;
+    }
+
+    .yt-player-wrap {
+      display: none;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px dashed var(--border);
+    }
+
+    .yt-player-status {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .yt-player-close-btn {
+      background: none;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 2px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .yt-player-close-btn:hover {
+      color: var(--text);
+      background: var(--btnHover, var(--btn-hover));
+    }
+
+    #yt-stream-video {
+      width: 100%;
+      max-height: 380px;
+      border-radius: 10px;
+      background: #000;
+      display: block;
     }
 
     .yt-dl-progress-wrap {
@@ -712,8 +766,9 @@
               </div>
             </div>
             <div class="yt-actions" style="flex-wrap: wrap; gap: 8px;">
-              <button id="btn-dl-mp4" class="yt-dl-btn" style="flex: 1 1 140px; font-weight: 700;">🎬 MP4 다운로드</button>
-              <button id="btn-dl-mp3" class="yt-dl-btn" style="flex: 1 1 140px; font-weight: 700;">🎵 MP3 다운로드</button>
+              <button id="btn-stream-play" class="yt-dl-btn yt-btn-play" style="flex: 1 1 110px; font-weight: 700;">▶ 바로 재생</button>
+              <button id="btn-dl-mp4" class="yt-dl-btn" style="flex: 1 1 120px; font-weight: 700;">🎬 MP4 다운로드</button>
+              <button id="btn-dl-mp3" class="yt-dl-btn" style="flex: 1 1 120px; font-weight: 700;">🎵 MP3 다운로드</button>
             </div>
             <div id="yt-dl-progress" class="yt-dl-progress-wrap">
               <div class="yt-dl-progress-head">
@@ -725,6 +780,13 @@
               </div>
             </div>
           </div>
+        </div>
+        <div id="yt-player-wrap" class="yt-player-wrap">
+          <div class="yt-player-status">
+            <span id="yt-player-status-text">⏳ 스트림 연결 중...</span>
+            <button id="btn-stream-close" type="button" class="yt-player-close-btn">플레이어 닫기</button>
+          </div>
+          <video id="yt-stream-video" controls playsinline preload="metadata"></video>
         </div>
       </div>
     </div>
@@ -782,8 +844,58 @@
     const analyzeBtn = document.getElementById('yt-analyze');
     const resultCard = document.getElementById('yt-result');
 
+    // 실시간 스트리밍 플레이어 정지 및 정리
+    function stopStreamPlayer() {
+      const wrap = document.getElementById('yt-player-wrap');
+      const video = document.getElementById('yt-stream-video');
+      if (video) {
+        try { video.pause(); } catch {}
+        video.removeAttribute('src');
+        try { video.load(); } catch {}
+      }
+      if (wrap) wrap.style.display = 'none';
+    }
+
+    // 광고 없는 실시간 스트리밍 재생 시작
+    function startStreamPlayer() {
+      if (!currentVideoUrl) {
+        alert('먼저 영상을 선택하거나 URL을 분석하세요.');
+        return;
+      }
+      const wrap = document.getElementById('yt-player-wrap');
+      const video = document.getElementById('yt-stream-video');
+      const statusText = document.getElementById('yt-player-status-text');
+      if (!wrap || !video) return;
+
+      const apiBase = (window.GumaCore && window.GumaCore.getApiBase) ? window.GumaCore.getApiBase() : API_BASE;
+      const streamUrl = `${apiBase}/api/youtube/stream?url=${encodeURIComponent(currentVideoUrl)}`;
+
+      wrap.style.display = 'block';
+      if (statusText) statusText.textContent = '⏳ 실시간 스트림 연결 중... (잠시만 기다려 주세요)';
+
+      video.oncanplay = () => {
+        if (statusText) statusText.textContent = '▶ 실시간 스트리밍 재생 중 (광고 없음)';
+      };
+      video.onwaiting = () => {
+        if (statusText) statusText.textContent = '⏳ 버퍼링 중...';
+      };
+      video.onplaying = () => {
+        if (statusText) statusText.textContent = '▶ 실시간 스트리밍 재생 중 (광고 없음)';
+      };
+      video.onerror = () => {
+        if (!video.getAttribute('src')) return;
+        if (statusText) statusText.textContent = '⚠️ 스트림 재생 실패 — 잠시 후 다시 누르거나 MP4 다운로드를 이용해 주세요.';
+      };
+
+      video.src = streamUrl;
+      video.play().catch(() => {
+        if (statusText) statusText.textContent = '▶ 준비 완료 — 재생 버튼을 눌러 시작하세요.';
+      });
+    }
+
     // 팝업 내부 폼 및 결과 카드 완전 초기화 함수
     function resetModalForm() {
+      stopStreamPlayer();
       currentVideoUrl = '';
       if (urlInput) urlInput.value = '';
       if (clearBtn) clearBtn.style.display = 'none';
@@ -1400,6 +1512,8 @@
       }
     }
 
+    document.getElementById('btn-stream-play').addEventListener('click', startStreamPlayer);
+    document.getElementById('btn-stream-close').addEventListener('click', stopStreamPlayer);
     document.getElementById('btn-dl-mp4').addEventListener('click', () => triggerDownload('mp4'));
     document.getElementById('btn-dl-mp3').addEventListener('click', () => triggerDownload('mp3'));
 

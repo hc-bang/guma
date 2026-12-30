@@ -270,42 +270,86 @@
       background: color-mix(in srgb, var(--accent, #3b82f6) 26%, var(--btn)) !important;
     }
 
-    .yt-player-wrap {
+    /* 전체 화면 시네마 스트리밍 플레이어 오버레이 */
+    .yt-fs-player {
       display: none;
-      margin-top: 14px;
-      padding-top: 14px;
-      border-top: 1px dashed var(--border);
+      position: fixed;
+      inset: 0;
+      z-index: 2000;
+      background: #000;
+      flex-direction: column;
     }
 
-    .yt-player-status {
-      font-size: 12px;
-      color: var(--muted);
-      margin-bottom: 8px;
+    .yt-fs-player.open {
+      display: flex;
+    }
+
+    .yt-fs-topbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 12px;
+      padding: 10px 16px;
+      background: rgba(15, 18, 25, 0.92);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+      color: #fff;
+      flex-shrink: 0;
     }
 
-    .yt-player-close-btn {
-      background: none;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      border-radius: 6px;
-      padding: 2px 8px;
-      font-size: 11px;
+    .yt-fs-title-wrap {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .yt-fs-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #fff;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .yt-fs-status {
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.72);
+    }
+
+    .yt-fs-close-btn {
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      color: #fff;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 700;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
-    .yt-player-close-btn:hover {
-      color: var(--text);
-      background: var(--btnHover, var(--btn-hover));
+    .yt-fs-close-btn:hover {
+      background: rgba(255, 255, 255, 0.24);
+    }
+
+    .yt-fs-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
     }
 
     #yt-stream-video {
       width: 100%;
-      max-height: 380px;
-      border-radius: 10px;
+      height: 100%;
+      max-width: 100vw;
+      max-height: 100%;
+      object-fit: contain;
       background: #000;
       display: block;
     }
@@ -781,14 +825,21 @@
             </div>
           </div>
         </div>
-        <div id="yt-player-wrap" class="yt-player-wrap">
-          <div class="yt-player-status">
-            <span id="yt-player-status-text">⏳ 스트림 연결 중...</span>
-            <button id="btn-stream-close" type="button" class="yt-player-close-btn">플레이어 닫기</button>
-          </div>
-          <video id="yt-stream-video" controls playsinline preload="metadata"></video>
-        </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 전체 화면 스트리밍 플레이어 오버레이 -->
+  <div id="yt-fs-player" class="yt-fs-player" aria-hidden="true">
+    <div class="yt-fs-topbar">
+      <div class="yt-fs-title-wrap">
+        <div id="yt-fs-title" class="yt-fs-title">영상 재생</div>
+        <div id="yt-player-status-text" class="yt-fs-status">⏳ 스트림 연결 중...</div>
+      </div>
+      <button id="btn-stream-close" type="button" class="yt-fs-close-btn">✕ 닫기</button>
+    </div>
+    <div class="yt-fs-stage">
+      <video id="yt-stream-video" controls playsinline preload="metadata"></video>
     </div>
   </div>
 
@@ -844,36 +895,55 @@
     const analyzeBtn = document.getElementById('yt-analyze');
     const resultCard = document.getElementById('yt-result');
 
-    // 실시간 스트리밍 플레이어 정지 및 정리
+    // 전체 화면 스트리밍 플레이어 정지 및 닫기
     function stopStreamPlayer() {
-      const wrap = document.getElementById('yt-player-wrap');
+      const fsWrap = document.getElementById('yt-fs-player');
       const video = document.getElementById('yt-stream-video');
+      if (document.fullscreenElement && document.exitFullscreen) {
+        try { document.exitFullscreen().catch(() => {}); } catch {}
+      }
       if (video) {
         try { video.pause(); } catch {}
         video.removeAttribute('src');
         try { video.load(); } catch {}
       }
-      if (wrap) wrap.style.display = 'none';
+      if (fsWrap) {
+        fsWrap.classList.remove('open');
+        fsWrap.setAttribute('aria-hidden', 'true');
+      }
+      if (!ytModal || !ytModal.classList.contains('open')) {
+        document.body.style.overflow = '';
+      }
     }
 
-    // 광고 없는 실시간 스트리밍 재생 시작
+    // 광고 없는 전체 화면 실시간 스트리밍 재생 시작
     function startStreamPlayer() {
       if (!currentVideoUrl) {
         alert('먼저 영상을 선택하거나 URL을 분석하세요.');
         return;
       }
-      const wrap = document.getElementById('yt-player-wrap');
+      const fsWrap = document.getElementById('yt-fs-player');
+      const fsTitle = document.getElementById('yt-fs-title');
       const video = document.getElementById('yt-stream-video');
       const statusText = document.getElementById('yt-player-status-text');
-      if (!wrap || !video) return;
+      if (!fsWrap || !video) return;
 
       const apiBase = (window.GumaCore && window.GumaCore.getApiBase) ? window.GumaCore.getApiBase() : API_BASE;
       const streamUrl = `${apiBase}/api/youtube/stream?url=${encodeURIComponent(currentVideoUrl)}`;
+      const titleText = document.getElementById('yt-card-title')?.textContent?.trim() || '영상 재생';
 
-      wrap.style.display = 'block';
+      if (fsTitle) fsTitle.textContent = titleText;
+      fsWrap.classList.add('open');
+      fsWrap.setAttribute('aria-hidden', 'false');
+      document.body.style.overflow = 'hidden';
       if (statusText) statusText.textContent = '⏳ 실시간 스트림 연결 중... (잠시만 기다려 주세요)';
 
       video.oncanplay = () => {
+        if (video.paused) {
+          video.play().catch(() => {
+            if (statusText) statusText.textContent = '▶ 준비 완료 — 재생 버튼을 눌러 시작하세요.';
+          });
+        }
         if (statusText) statusText.textContent = '▶ 실시간 스트리밍 재생 중 (광고 없음)';
       };
       video.onwaiting = () => {
@@ -888,9 +958,7 @@
       };
 
       video.src = streamUrl;
-      video.play().catch(() => {
-        if (statusText) statusText.textContent = '▶ 준비 완료 — 재생 버튼을 눌러 시작하세요.';
-      });
+      video.load();
     }
 
     // 팝업 내부 폼 및 결과 카드 완전 초기화 함수
@@ -951,8 +1019,15 @@
       });
     }
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && ytModal && ytModal.classList.contains('open')) {
-        closeModal();
+      if (e.key === 'Escape') {
+        const fsWrap = document.getElementById('yt-fs-player');
+        if (fsWrap && fsWrap.classList.contains('open')) {
+          stopStreamPlayer();
+          return;
+        }
+        if (ytModal && ytModal.classList.contains('open')) {
+          closeModal();
+        }
       }
     });
 

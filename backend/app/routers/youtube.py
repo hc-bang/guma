@@ -1353,13 +1353,34 @@ def _resolve_stream_info(clean_url: str, force_refresh: bool = False) -> Dict[st
 def stream_youtube_video(url: str, request: Request):
     """
     유튜브 영상을 디스크 저장 없이 실시간 프록시 스트리밍합니다.
-    브라우저의 HTTP Range 헤더를 그대로 중계하여 구간 탐색(Seek) 및 즉시 재생을 지원합니다.
+    - 브라우저가 끝 바이트 없는 'Range: bytes=0-' 요청을 보내더라도 YouTube CDN/Cloudflare 502를
+      방지하기 위해 최대 2MB 단위로 자동 청킹하여 표준 HTTP 206 Partial Content로 응답합니다.
     """
     if not url:
         raise HTTPException(status_code=400, detail="유효한 유튜브 URL이 필요합니다.")
 
     clean_url = _normalize_youtube_url(url)
-    range_header = request.headers.get("range")
+    raw_range = (request.headers.get("range") or "").strip()
+
+    # 최대 청크 크기 2MB (YouTube CDN 및 Cloudflare 터널 502 방지 + 즉각적인 구간 탐색 지원)
+    MAX_CHUNK_BYTES = 2 * 1024 * 1024
+
+    start_byte = 0
+    end_byte: Optional[int] = None
+    if raw_range.startswith("bytes="):
+        spec = raw_range[6:].split(",")[0].strip()
+        if "-" in spec:
+            s_part, e_part = spec.split("-", 1)
+            if s_part.strip().isdigit():
+                start_byte = int(s_part.strip())
+            if e_part.strip().isdigit():
+                end_byte = int(e_part.strip())
+
+    # 끝 바이트가 없거나 2MB보다 큰 범위 요청이면 2MB로 자동 분할
+    if end_byte is None or (end_byte - start_byte + 1) > MAX_CHUNK_BYTES:
+        end_byte = start_byte + MAX_CHUNK_BYTES - 1
+
+    chunked_range = f"bytes={start_byte}-{end_byte}"
 
     def open_upstream(stream_info: Dict[str, Any]):
         hdrs = dict(stream_info.get("http_headers") or {})
@@ -1367,8 +1388,7 @@ def stream_youtube_video(url: str, request: Request):
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         )
-        if range_header:
-            hdrs["Range"] = range_header
+        hdrs["Range"] = chunked_range
         return requests.get(stream_info["stream_url"], headers=hdrs, stream=True, timeout=20)
 
     stream_info = _resolve_stream_info(clean_url, force_refresh=False)
@@ -1399,7 +1419,7 @@ def stream_youtube_video(url: str, request: Request):
 
     def iter_stream():
         try:
-            for chunk in upstream.iter_content(chunk_size=262144):
+            for chunk in upstream.iter_content(chunk_size=131072):
                 if chunk:
                     yield chunk
         finally:
